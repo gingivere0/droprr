@@ -12,6 +12,12 @@
   // How long a sender waits for "saved" or "failed" once it has sent an item. The other side answers every item,
   // so this only ends a wait that would otherwise last until the connection closes.
   const REPLY_MS = 10 * 60 * 1000;
+  // A send that can't get anything out for this long is stuck: the other side stopped reading (its app was closed
+  // or put away, or the network dropped without the connection noticing yet).
+  const STALL_MS = 30 * 1000;
+  // A connection that stays "disconnected" this long is treated as gone, rather than waiting for "failed".
+  const DISCONNECTED_MS = 15 * 1000;
+  const LOST = "the connection was lost";
 
   function base64url(bytes) {
     let text = "";
@@ -225,8 +231,12 @@
   // browser's hello was accepted), items and file chunks are ignored, so nothing piles up in memory unasked.
   // Receiving is idle (incoming is null) or collecting/streaming one file; every file that starts gets exactly one
   // reply, even when another one interrupts it or its "done" doesn't match.
+  //
+  // Pass the peer connection as pc: a connection that fails, or drops and doesn't come back, ends the link like a
+  // closed channel, so sends waiting on it fail instead of waiting forever (a dead connection's channel can stay
+  // "open" for a long time).
   class Link {
-    constructor(channel, { onControl, onItem, onFileStream, onProgress, onClose, accepting = () => true } = {}) {
+    constructor(channel, { onControl, onItem, onFileStream, onProgress, onClose, pc, accepting = () => true } = {}) {
       this.channel = channel;
       this.onControl = onControl;
       this.onItem = onItem;
@@ -239,31 +249,54 @@
       this.waiting = new Map();
       this.queue = Promise.resolve();
       this.inQueue = Promise.resolve();
+      this.lost = false;
       channel.binaryType = "arraybuffer";
       channel.bufferedAmountLowThreshold = HIGH_WATER / 4;
       channel.onmessage = (event) => this.onMessage(event.data);
-      channel.onclose = () => {
-        const active = this.incoming;
-        this.incoming = null;
-        if (active) this.abortIncoming(active);
-        for (const { reject } of this.waiting.values()) reject(new Error("disconnected"));
-        this.waiting.clear();
-        this.onClose?.();
-      };
+      channel.onclose = () => this.end("disconnected");
+      if (pc) this.watch(pc);
     }
 
     get open() {
-      return this.channel.readyState === "open";
+      return !this.lost && this.channel.readyState === "open";
+    }
+
+    watch(pc) {
+      pc.addEventListener("connectionstatechange", () => {
+        clearTimeout(this.disconnectTimer);
+        if (this.lost) return;
+        const state = pc.connectionState;
+        if (state === "failed" || state === "closed") this.end(LOST);
+        else if (state === "disconnected") {
+          this.disconnectTimer = setTimeout(() => { if (pc.connectionState === "disconnected") this.end(LOST); }, DISCONNECTED_MS);
+        }
+      });
+    }
+
+    // The link is over (its channel closed or its connection died): fail everything waiting, once. The file being
+    // received is aborted before onClose, so the app hears that it didn't arrive before it hears the link closed.
+    end(reason) {
+      if (this.lost) return;
+      this.lost = true;
+      clearTimeout(this.disconnectTimer);
+      for (const { reject } of this.waiting.values()) reject(new Error(reason));
+      this.waiting.clear();
+      const active = this.incoming;
+      this.incoming = null;
+      if (active) this.abortIncoming(active, reason);
+      this.wake?.();
+      try { this.channel.close(); } catch { /* already closed */ }
+      this.onClose?.();
     }
 
     control(message) {
       if (this.open) this.channel.send(JSON.stringify(message));
     }
 
-    async abortIncoming(item) {
+    async abortIncoming(item, reason) {
       if (!item?.writer || item.aborted) return;
       item.aborted = true;
-      try { await item.writer.abort?.(); } catch { /* best effort */ }
+      try { await item.writer.abort?.(reason); } catch { /* best effort */ }
     }
 
     onMessage(data) {
@@ -294,7 +327,7 @@
       if (item.received + bytes.byteLength > item.size) {
         this.incoming = null;
         this.failedId = item.id;
-        await this.abortIncoming(item);
+        await this.abortIncoming(item, "too large");
         this.control({ t: "failed", id: item.id, e: "too large" });
         return;
       }
@@ -319,8 +352,9 @@
         } catch (error) {
           if (this.incoming === item) this.incoming = null;
           this.failedId = item.id;
-          await this.abortIncoming(item);
-          this.control({ t: "failed", id: item.id, e: String(error?.message || error).slice(0, 200) });
+          const reason = String(error?.message || error).slice(0, 200);
+          await this.abortIncoming(item, reason);
+          this.control({ t: "failed", id: item.id, e: reason });
           return;
         }
       } else {
@@ -334,7 +368,7 @@
     }
 
     async receiveMessage(message) {
-      if (["text", "file", "done"].includes(message.t) && !this.accepting()) return;
+      if (["text", "file", "done"].includes(message.t) && (this.lost || !this.accepting())) return;
       switch (message.t) {
         case "text":
           this.deliver({ id: message.id, kind: message.kind === "url" ? "url" : "text", content: String(message.content ?? "") });
@@ -344,7 +378,7 @@
           this.incoming = null;
           this.failedId = null;
           if (prev) {
-            await this.abortIncoming(prev);
+            await this.abortIncoming(prev, "interrupted");
             this.control({ t: "failed", id: prev.id, e: "interrupted" });
           }
           const size = Number(message.size ?? 0);
@@ -369,7 +403,7 @@
               writer, flushed: 0, buffered: 0, buffer: new Uint8Array(Math.min(STREAM_BATCH, size)), aborted: false,
             };
             if (!this.open) {
-              await this.abortIncoming(item);
+              await this.abortIncoming(item, LOST);
               return;
             }
             this.incoming = item;
@@ -390,13 +424,13 @@
             return;
           }
           if (item.id !== message.id) {
-            await this.abortIncoming(item);
+            await this.abortIncoming(item, "incomplete");
             this.control({ t: "failed", id: item.id, e: "incomplete" });
             this.control({ t: "failed", id: message.id, e: "unknown file" });
             return;
           }
           if (item.received !== item.size) {
-            await this.abortIncoming(item);
+            await this.abortIncoming(item, "incomplete");
             this.control({ t: "failed", id: item.id, e: "incomplete" });
             return;
           }
@@ -410,8 +444,9 @@
               await item.writer.finish();
               this.control({ t: "saved", id: item.id });
             } catch (error) {
-              await this.abortIncoming(item);
-              this.control({ t: "failed", id: item.id, e: String(error?.message || error).slice(0, 200) });
+              const reason = String(error?.message || error).slice(0, 200);
+              await this.abortIncoming(item, reason);
+              this.control({ t: "failed", id: item.id, e: reason });
             }
           } else {
             this.deliver({ id: item.id, kind: "file", name: item.name, blob: new Blob(item.parts, { type: item.type }) });
@@ -453,13 +488,45 @@
       }, REPLY_MS);
     }
 
+    // Waits until the channel's buffer has room. Fails if the link ends, or if nothing leaves the buffer for
+    // STALL_MS (the other side stopped reading).
     async drain() {
+      let lowest = this.channel.bufferedAmount;
+      let since = Date.now();
       while (this.channel.bufferedAmount > HIGH_WATER) {
-        if (!this.open) throw new Error("disconnected");
+        if (!this.open) throw new Error(this.lost ? LOST : "disconnected");
+        const amount = this.channel.bufferedAmount;
+        if (amount < lowest) {
+          lowest = amount;
+          since = Date.now();
+        } else if (Date.now() - since > STALL_MS) {
+          this.end("the other device stopped responding");
+          throw new Error("the other device stopped responding");
+        }
         await new Promise((resolve) => {
-          this.channel.onbufferedamountlow = () => { this.channel.onbufferedamountlow = null; resolve(); };
-          setTimeout(resolve, 250);
+          const done = () => {
+            clearTimeout(timer);
+            this.channel.onbufferedamountlow = null;
+            this.wake = null;
+            resolve();
+          };
+          const timer = setTimeout(done, 250);
+          this.channel.onbufferedamountlow = done;
+          this.wake = done; // end() doesn't wait for the timer
         });
+      }
+    }
+
+    // Sends one chunk once there is room. read() returns its bytes; the link can end while they're read.
+    async sendChunk(read) {
+      await this.drain();
+      const chunk = await read();
+      if (!this.open) throw new Error(this.lost ? LOST : "disconnected");
+      try {
+        this.channel.send(chunk);
+      } catch {
+        // The channel closed between the check and the send.
+        throw new Error(this.lost ? LOST : "disconnected");
       }
     }
 
@@ -496,19 +563,15 @@
                 throw new Error("couldn't read the file");
               }
               for (let pos = 0; pos < window.byteLength; pos += CHUNK) {
-                await this.drain();
-                if (!this.open) throw new Error("disconnected");
                 const end = Math.min(pos + CHUNK, window.byteLength);
-                this.channel.send(window.buffer.slice(window.byteOffset + pos, window.byteOffset + end));
+                await this.sendChunk(() => window.buffer.slice(window.byteOffset + pos, window.byteOffset + end));
                 this.onProgress?.({ direction: "out", id, name: fileName, done: offset + end, total: size });
               }
               offset += window.byteLength;
             }
           } else {
             for (let offset = 0; offset < size; offset += CHUNK) {
-              await this.drain();
-              if (!this.open) throw new Error("disconnected");
-              this.channel.send(await source.slice(offset, offset + CHUNK).arrayBuffer());
+              await this.sendChunk(() => source.slice(offset, offset + CHUNK).arrayBuffer());
               this.onProgress?.({ direction: "out", id, name: fileName, done: Math.min(offset + CHUNK, size), total: size });
             }
           }

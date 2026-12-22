@@ -36,9 +36,20 @@
       finish() {
         post({ t: "fileEnd", key });
       },
-      abort() {
-        post({ t: "fileAbort", key });
+      abort(reason) {
+        post({ t: "fileAbort", key, e: String(reason || "") });
       },
+    };
+  }
+
+  // Progress both ways, about once a percent (every 16 KB chunk would flood the app).
+  function throttledProgress(roomOf) {
+    let shown = null;
+    return (p) => {
+      const step = Math.max(256 * 1024, p.total / 100);
+      if (shown && shown.id === p.id && shown.direction === p.direction && p.done < p.total && p.done - shown.done < step) return;
+      shown = { id: p.id, direction: p.direction, done: p.done };
+      post({ t: "progress", room: roomOf(), direction: p.direction, done: p.done, total: p.total });
     };
   }
 
@@ -110,6 +121,7 @@
       current.relay.close();
       let rid = 0;
       current.link = new Link(channel, {
+        pc,
         onControl: (message) => {
           if (message.t === "welcome") {
             current.done = true;
@@ -127,7 +139,7 @@
         },
         onItem: (item) => deliver(room, item),
         onFileStream: (file) => openFileStream(room, () => `${room}:${++rid}`, file),
-        onProgress: (p) => post({ t: "progress", room, direction: p.direction, done: p.done, total: p.total }),
+        onProgress: throttledProgress(() => room),
         onClose: () => {
           pc.close();
           // Only this room's current connection reports closed. One that was replaced or closed on purpose
@@ -262,6 +274,7 @@
     let rid = 0;
     let id = null;
     guest.link = new Link(channel, {
+      pc: guest.pc,
       accepting: () => guest.accepted,
       onControl: (message) => {
         if (message.t !== "hello" || guest.hello) return;
@@ -288,7 +301,7 @@
       },
       onItem: (item) => deliver(id, item),
       onFileStream: (file) => openFileStream(id, () => `${id}:${++rid}`, file),
-      onProgress: (p) => post({ t: "progress", room: id, direction: p.direction, done: p.done, total: p.total }),
+      onProgress: throttledProgress(() => id),
       onClose: () => {
         if (h.guests.get(cid) === guest) h.guests.delete(cid);
         guest.pc.close();

@@ -310,6 +310,115 @@ test("Link aborts active onFileStream writer on overflow, interruption, and inco
   assert.deepEqual(replies.filter((r) => r.id === "short"), [{ t: "failed", id: "short", e: "incomplete" }]);
 });
 
+// ---- 2b. Dead connections and stalled sends ---------------------------------------------------------------
+
+function createPeerConnection() {
+  const pc = new EventTarget();
+  pc.connectionState = "connected";
+  pc.change = (state) => {
+    pc.connectionState = state;
+    pc.dispatchEvent(new Event("connectionstatechange"));
+  };
+  return pc;
+}
+
+const settle = () => new Promise((r) => setImmediate(r));
+
+test("a failed peer connection rejects the pending send, aborts the open writer, and closes the link once", async () => {
+  const [rawPeer, channel] = createChannelPair();
+  const pc = createPeerConnection();
+  const events = [];
+  const link = new Link(channel, {
+    pc,
+    onFileStream: async () => ({
+      async write() {},
+      async finish() { events.push("finish"); },
+      async abort(reason) { events.push(`abort: ${reason}`); },
+    }),
+    onClose: () => events.push("close"),
+  });
+  rawPeer.send(JSON.stringify({ t: "file", id: "in", name: "a.bin", size: 100, type: "application/octet-stream" }));
+  rawPeer.send(new Uint8Array(10).buffer);
+  await settle();
+  await link.inQueue;
+  const pending = assert.rejects(link.sendText("hello", "text"), { message: "the connection was lost" });
+  await settle();
+
+  pc.change("failed");
+  await pending;
+  pc.change("closed");
+  channel.onclose();
+
+  assert.deepEqual(events, ["abort: the connection was lost", "close"]);
+  assert.equal(link.open, false);
+  assert.equal(channel.readyState, "closed");
+});
+
+test("a connection that stays disconnected for 15 s ends the link; one that recovers doesn't", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const [, channel] = createChannelPair();
+  const pc = createPeerConnection();
+  let closes = 0;
+  const link = new Link(channel, { pc, onClose: () => { closes++; } });
+
+  pc.change("disconnected");
+  t.mock.timers.tick(14_999);
+  pc.change("connected");
+  t.mock.timers.tick(60_000);
+  assert.equal(link.open, true);
+  assert.equal(closes, 0);
+
+  pc.change("disconnected");
+  t.mock.timers.tick(14_999);
+  assert.equal(link.open, true);
+  t.mock.timers.tick(1);
+  assert.equal(link.open, false);
+  assert.equal(closes, 1);
+});
+
+test("a send buffer stuck for 30 s fails the send; a slowly draining one doesn't", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const run = async (ticks) => {
+    for (let i = 0; i < ticks; i++) {
+      await settle();
+      t.mock.timers.tick(250);
+    }
+    await settle();
+  };
+  const send = (drainedPerTick) => {
+    const [chA, chB] = createChannelPair();
+    chA.bufferedAmount = 2 * 1024 * 1024;
+    const link = new Link(chA, {});
+    new Link(chB, { onItem: async () => {} });
+    const state = { link, channel: chA, result: null };
+    state.done = link.sendFile(new Blob([new Uint8Array(32 * 1024)]), "a.bin")
+      .then(() => { state.result = "sent"; }, (error) => { state.result = error.message; });
+    state.run = async (ticks) => {
+      for (let i = 0; i < ticks; i++) {
+        chA.bufferedAmount -= drainedPerTick;
+        await run(1);
+      }
+    };
+    return state;
+  };
+
+  const stuck = send(0);
+  await stuck.run(119);
+  assert.equal(stuck.result, null);
+  await stuck.run(6);
+  assert.equal(stuck.result, "the other device stopped responding");
+  assert.equal(stuck.link.open, false);
+
+  const slow = send(1024);
+  await slow.run(240); // 60 s, still above the 1 MB mark
+  assert.equal(slow.result, null);
+  assert.equal(slow.link.open, true);
+  slow.channel.bufferedAmount = 0;
+  slow.channel.onbufferedamountlow?.();
+  await slow.done;
+  assert.equal(slow.result, "sent");
+});
+
 // ---- 3. Relay Worker (/host/<room> v2 auth + legacy /host/<key> fallback) ----------------------------------
 
 function createRelayHarness() {
