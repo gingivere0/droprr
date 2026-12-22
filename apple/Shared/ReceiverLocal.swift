@@ -133,10 +133,13 @@ extension DroprrReceiver {
             "/private/etc",
             "/system",
             "/private/var/db",
-            normalizeDir(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library").standardizedFileURL.path),
-            normalizeDir(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library").resolvingSymlinksInPath().standardizedFileURL.path),
             normalizeDir((NSHomeDirectory() as NSString).appendingPathComponent("Library")),
         ]
+        #if os(macOS) // homeDirectoryForCurrentUser is unavailable on iOS
+        let homeLibrary = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library")
+        blockedDirs.insert(normalizeDir(homeLibrary.standardizedFileURL.path))
+        blockedDirs.insert(normalizeDir(homeLibrary.resolvingSymlinksInPath().standardizedFileURL.path))
+        #endif
         if let userLib = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first {
             blockedDirs.insert(normalizeDir(userLib.standardizedFileURL.path))
             blockedDirs.insert(normalizeDir(userLib.resolvingSymlinksInPath().standardizedFileURL.path))
