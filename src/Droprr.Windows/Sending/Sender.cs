@@ -30,7 +30,7 @@ public sealed class NotTailscaleException(string host)
 public sealed class IdentityChangedException(string name)
     : Exception($"{name}'s identity changed. Pair again.");
 
-static class Sender
+static partial class Sender
 {
     // Connecting gets 5 seconds; once connected, a large file has as long as it needs, as long as it keeps moving
     // (see PostAsync). Plain HTTP only ever goes to Tailscale addresses (or this PC), so tokens and files never
@@ -370,14 +370,6 @@ static class Sender
         cancel.ThrowIfCancellationRequested();
         return (false, identityChanged ? $"{peer.Name}'s identity changed. Pair again." : "Couldn't reach it");
     }
-
-    // "url" for a single http(s) link, otherwise "text".
-    public static string TextType(string text) =>
-        !text.Contains('\n') && !text.Contains(' ')
-        && Uri.TryCreate(text, UriKind.Absolute, out var uri)
-        && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-            ? "url"
-            : "text";
 
     // Gives up once nothing has moved for StallTimeout, rather than after a fixed time, so a large file over a slow
     // link has as long as it needs.

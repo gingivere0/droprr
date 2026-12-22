@@ -165,7 +165,7 @@ private struct PeerRow: View {
             GlyphCircle(symbol: Theme.symbol(for: peer), size: 34)
             VStack(alignment: .leading, spacing: Space.xs) {
                 Text(peer.name).font(.body.weight(.medium))
-                Text(peer.isPhone ? "iPhone · collects items when opened"
+                Text(peer.isPhone ? "iPhone · while Droprr is open on this Wi-Fi"
                      : peer.isBrowser ? (peer.deviceKind == "ios" ? "iPhone · while Droprr is open on it" : "Browser · while its page is open")
                      : peer.addressLine)
                     .font(.caption)
@@ -175,7 +175,7 @@ private struct PeerRow: View {
                 statusLine
             }
             Spacer()
-            if !peer.isPhone && !peer.isBrowser {
+            if (!peer.isPhone || !(peer.token ?? "").isEmpty) && !peer.isBrowser {
                 Button("Test", action: onTest)
                     .buttonStyle(.bordered).controlSize(.small)
             }

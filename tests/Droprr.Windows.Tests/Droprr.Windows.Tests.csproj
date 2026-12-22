@@ -16,6 +16,9 @@
     <Compile Include="..\..\src\Droprr.Windows\Codes\*.cs" Link="Codes\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\Droprr.Windows\Browser\BrowserAccess.cs" Link="Browser\BrowserAccess.cs" />
     <Compile Include="..\..\src\Droprr.Windows\LocalApi\LocalApi.cs" Link="LocalApi\LocalApi.cs" />
+    <Compile Include="..\..\src\Droprr.Windows\Receiving\FileNames.cs" Link="Receiving\FileNames.cs" />
+    <Compile Include="..\..\src\Droprr.Windows\Sending\Sender.TextType.cs" Link="Sending\Sender.TextType.cs" />
+    <Compile Include="..\..\src\Droprr.Windows\Pairing\LanPairGuard.cs" Link="Pairing\LanPairGuard.cs" />
     <None Include="qr-style-vector.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

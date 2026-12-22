@@ -326,7 +326,7 @@ A desktop also still adds an unknown name that calls `GET /inbox?for=` as an `"i
 | HTTPS | `53319` (the HTTP port + 1) | Loopback, Tailscale, and private LAN ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fe80::/10`, and `fd00::/8` | The LAN, where it's required, and Tailscale, where it's optional. |
 
 - A receiver drops any connection from an address outside its port's list, as in [Implementation notes](#implementation-notes). Every request still needs a bearer token, except [`POST /pair/request` and `POST /pair/confirm`](#lan-pairing-post-pairrequest-post-pairconfirm).
-- On HTTPS, every protocol 2 client presents its [device certificate](#device-identity) as the TLS client certificate, on every request. A receiver may require it.
+- On HTTPS, every protocol 2 client presents its [device certificate](#device-identity) as the TLS client certificate, on every request. A receiver may require it, and when a request on the peer HTTPS port authenticates with a device token whose peer already has a pinned fingerprint, the client certificate's fingerprint must match that pin (`401` otherwise).
 - **Tokens and file contents never travel over plain HTTP outside Tailscale.** A sender uses only HTTPS for a LAN address.
 - When the **Local network** setting is off, a device doesn't listen on `53319`, advertise, browse, or send over the LAN.
 
@@ -409,7 +409,7 @@ Pairing by picking a device that discovery found, without a QR code and without 
 5. The receiver asks: "Pair with `<name>`? Only if you started pairing on `<name>` and it shows `<code>`." It shows the prompt without taking keyboard focus and with no default button, so typing elsewhere can't accept it. `/pair/confirm` stays open until the person answers, for up to 60 seconds.
 6. **Accept:** the receiver adds a **new** peer with the requester's `id` and its certificate fingerprint pinned, mints a device token, and answers `200` with the same body as [`POST /pair`](#post-pair), plus its `id`, `fp`, `tlsPort`, `lan`, and `host`. When the receiver is an iPhone, the response's `token` is one the phone minted for the requester. The requester pins `fpS` and stores the token. **Decline:** `403` with `"declined"`. **No answer:** `408` with `"timed out"`.
 
-**Limits:** only over HTTPS on the TLS port, never on plain HTTP (`404` there). Bodies over 64 KB are refused. One pairing at a time: a second `/pair/request` while a session or prompt is open gets `429`. After three declines, timeouts, or wrong reveals from the same address within 10 minutes, the receiver answers `429` to that address for 10 minutes. A request is never accepted without a person confirming it.
+**Limits:** only over HTTPS on the TLS port, never on plain HTTP (`404` there). Bodies over 64 KB are refused. Only one confirmation prompt is shown at a time (`429` while prompting), and unconfirmed `/pair/request` sessions are capped (at most 8 open, at most 2 per address bucket) so an unconfirmed request can't lock out other devices. After three declines, timeouts, or wrong reveals from the same address bucket within 10 minutes (an IPv4 address, all of `fe80::/10`, or a `/64` prefix for other IPv6), the receiver answers `429` to that bucket for 10 minutes. A request is never accepted without a person confirming it.
 
 ### Pairing rules
 
@@ -420,7 +420,7 @@ These keep one paired device from taking over another's record. They apply to ev
 - **A device token can't change who a peer is.** A `/pair` authenticated with a device token updates only that token's peer. It can fill in a missing `id` or fingerprint (a protocol 1 pairing upgrading), but never replace one, never take one that belongs to another peer, and never change the peer between phone and computer.
 - **Merging.** Two records are the same device only when they share a device id or a pinned fingerprint and don't have two different ids or two different pins. A shared host alone is never enough. A merge only adds a pin to a record that has none; it never moves one.
 - **Inbox fallback.** A main-token `GET /inbox?for=<name>` adds a phone only when no peer has that name; it never changes an existing peer.
-- **Plain HTTP is for Tailscale only.** A sender resolves a peer's host and uses plain HTTP only if the address is in `100.64.0.0/10`, in `fd7a:115c:a1e0::/48`, or loopback. Otherwise it refuses, rather than send a token or a file unencrypted.
+- **Plain HTTP is for Tailscale only.** A sender resolves a peer's host once, verifies every resolved address is in `100.64.0.0/10`, in `fd7a:115c:a1e0::/48`, or loopback, connects directly to that verified address (never re-resolving DNS for the request), and follows no HTTP redirects. Otherwise it refuses, rather than send a token or a file unencrypted.
 
 ### Sending
 
@@ -498,7 +498,7 @@ The page above needs a certificate warning on Wi-Fi. This variant has none, work
 
 - **Host key:** each computer makes 32 random bytes once and keeps them secret (encrypted like its tokens). Its **room** is the first 22 characters of `base64url(SHA-256(host key))` (132 bits). Base64url is always without padding.
 - **DTLS certificate:** the host page makes one ECDSA P-256 certificate with `RTCPeerConnection.generateCertificate` and keeps it in its own storage, so its fingerprint stays the same across restarts and updates. Browsers limit certificates to a year, so it's replaced a month before it expires; browsers that knew the old one must scan again. Its **fp** is the SHA-256 fingerprint's 32 bytes, base64url.
-- **Join secret:** 16 random bytes, base64url, valid for any number of browsers. It's open while anyone holds it: **Pair a phone** while that window is open (for at most 10 minutes), and a connected browser's **Show QR code** for 10 minutes. Each one lets go on its own, so closing the window doesn't end a code a browser is showing, and opening it keeps the secret that's already open. Never saved or logged.
+- **Join secret:** 16 random bytes, base64url, valid for any number of browsers. It's open only while **Pair a phone** (**Add a device**) is open on the computer (for at most 10 minutes). Closing that window ends its lease. Never saved or logged.
 - **The code:** the QR code is `<website>#<room>.<secret>.<fp>[.<app>]`, where `<fp>` is the first 22 characters of the DTLS fingerprint's base64url (132 bits, far beyond forging a certificate to match), so the QR code stays small. Older codes carry all 43 characters of the room and `fp`; everything that reads a code accepts both, and treats a 43-character room as its first 22. Scanning it with a phone's camera opens the website, which reads and then removes the fragment. The website can also scan it with its own camera button. It's the computer's only code; see [One code](#one-code).
 
 ### Relay
@@ -507,10 +507,10 @@ WebSockets, JSON text messages, at most 16 KB each, and at most 300 per socket p
 
 | Who | Connects to | Sends | Receives |
 | --- | --- | --- | --- |
-| Computer | `wss://<relay>/host/<host key>` | `{ "t": "to", "cid", "m" }`, `{ "t": "drop", "cid" }`, and the text `ping` every 30 seconds (answered with `pong`) | `{ "t": "join", "cid" }`, `{ "t": "from", "cid", "m" }`, `{ "t": "leave", "cid" }` |
+| Computer | `wss://<relay>/host/<room>` | `{ "t": "auth", "key": "<host key>" }` first, then `{ "t": "to", "cid", "m" }`, `{ "t": "drop", "cid" }`, and the text `ping` every 30 seconds (answered with `pong`) | `{ "t": "authed" }`, `{ "t": "join", "cid" }`, `{ "t": "from", "cid", "m" }`, `{ "t": "leave", "cid" }` |
 | Browser | `wss://<relay>/join/<room>` | `{ "m" }` | `{ "t": "msg", "m" }`, `{ "t": "offline" }` (no computer in the room), `{ "t": "refused" }` (dropped) |
 
-The relay hashes the host key itself and keeps the first 22 characters, so only the computer holding the key can host its room. A browser may join with the 22-character room or, from an older code, the full 43, which lands in the same room; someone who knows only the room ends up hosting a different, empty one. A newer host connection replaces an older one (close code `4000`). At most 16 browsers per room.
+The host connects under its public 22-character `<room>` so the secret host key never appears in a URL, then proves ownership by sending `{ "t": "auth", "key" }` in its first WebSocket message; the relay hashes `key`, checks that its first 22 characters equal `<room>` (closing with `4001` otherwise), and answers `{ "t": "authed" }`. (For compatibility with older clients and relays before redeployment, the relay also still accepts `wss://<relay>/host/<host key>`, and clients fall back to it only if `/host/<room>` is rejected before the WebSocket opens.) A browser may join with the 22-character room or, from an older code, the full 43, which lands in the same room. A newer authenticated host connection replaces an older one (close code `4000`). At most 16 browsers per room.
 
 ### Signaling (inside `m`)
 
@@ -519,7 +519,7 @@ The browser makes the offer, with one ordered, reliable data channel labeled `dr
 - browser → computer: `{ "t": "offer", "sdp" }` (under 12,000 characters) and `{ "t": "ice", "c" }`
 - computer → browser: `{ "t": "answer", "sdp" }` and `{ "t": "ice", "c" }`
 
-**The browser checks the computer:** the `a=fingerprint:sha-256` in the answer, as base64url, must start with the code's `fp` (at least 22 characters), or it closes the connection and says it isn't the computer that was scanned. DTLS then guarantees the data channel ends at the computer that holds that certificate, so the relay can't read or change anything on it.
+**The browser checks the computer:** every `a=fingerprint:` line in the answer (matched at the start of an SDP line across both session and media sections; there must be at least one) must use `sha-256`, encode the exact same 32-byte fingerprint, and as base64url start with the code's `fp` (at least 22 characters), or the browser closes the connection and says it isn't the computer that was scanned. DTLS then guarantees the data channel ends at the computer that holds that certificate, so the relay can't read or change anything on it.
 
 ### Data channel
 
@@ -532,9 +532,9 @@ Text frames are JSON. Binary frames are file chunks.
    - file: `{ "t": "file", "id", "name", "size", "type" }`, then binary chunks of at most 16 KB totaling `size`, then `{ "t": "done", "id" }`
    - the receiver answers `{ "t": "saved", "id" }`, or `{ "t": "failed", "id", "e" }`.
    Senders keep the channel's `bufferedAmount` under 1 MB.
-4. **Show QR code:** a connected browser may send `{ "t": "invite" }`. The computer opens its join secret if none is open (10 minutes, as from Pair a phone) and answers `{ "t": "invite", "link": "<website code>" }`, or `{ "t": "invite", "e" }` if it can't. The browser shows `<its own page URL>#<room>.<secret>.<fp>` as a QR code, blurred until tapped, so another phone can join the same computer. The computer ignores `invite` from a browser whose hello wasn't accepted.
+4. **Show QR code:** a connected browser may send `{ "t": "invite" }`. If the computer's join secret is already open (because **Pair a phone** / **Add a device** is open on the computer), the computer answers `{ "t": "invite", "link": "<website code>" }`; otherwise it never opens a join secret on its own and answers `{ "t": "invite", "e" }`. When open, the browser shows `<its own page URL>#<room>.<secret>.<fp>` as a QR code, blurred until tapped, so another phone can join the same computer. The computer ignores `invite` from a browser whose hello wasn't accepted.
 
-On the computer, items from a browser are saved, announced, and checked exactly like a `POST /send` from that browser's peer. Items for a `"web"` peer wait in its [inbox](#inbox-phone-pull) and go out over the data channel while it's connected, each removed once the browser answers `saved`. The browser offers each received file to save (the share sheet on phones) and each text to copy.
+On the computer, items from a browser are saved, announced, and checked like a `POST /send` from that browser's peer, except they never automatically overwrite the computer's clipboard (they can still be copied from Recent). Items for a `"web"` peer wait in its [inbox](#inbox-phone-pull) and go out over the data channel while it's connected, each removed once the browser answers `saved`. The browser offers each received file to save (the share sheet on phones) and each text to copy.
 
 ### Browsers as hosts
 
@@ -565,10 +565,11 @@ The host page reaches its app with same-origin requests that the app answers its
 | `GET /api/config` | `{ relay, key, name, secret }`, where `secret` is the open join secret or `null` |
 | `POST /api/ready { fp }` | The page's fingerprint, for the code |
 | `POST /api/hello { id, name, secret, token }` | `{ ok: true, peer, token }` (`peer` is the browser's id) or `{ ok: false, error }` |
-| `POST /api/p/<peer>/send` | An item from that browser, with a body as in `POST /send` (a raw file with `X-Droprr-Filename`, or JSON text) |
-| `GET /api/p/<peer>/inbox`, `GET` and `DELETE /api/p/<peer>/inbox/<id>` | That browser's queue, as in the inbox endpoints |
+| `POST /api/p/<peer>/send` | A text or link item (or small raw file) from that browser, with a body as in `POST /send` |
+| `POST /api/p/<peer>/upload`, `POST /api/p/<peer>/upload/<id>`, `POST /api/p/<peer>/upload/<id>/finish`, `DELETE /api/p/<peer>/upload/<id>` | Streams an incoming file from that browser in chunks straight to disk without holding it whole in memory |
+| `GET /api/p/<peer>/inbox`, `GET` and `DELETE /api/p/<peer>/inbox/<id>` | That browser's queue, as in the inbox endpoints (`GET` accepts `?offset=&length=` to stream file slices) |
 | `POST /api/status { browsers }` | The browser peers connected right now |
-| `POST /api/invite` | `{ ok: true, link }`: the website code, after opening the join secret if none was open |
+| `POST /api/invite` | `{ ok: true, link }` when the join secret is already open on the computer, else `{ ok: false, error }` |
 
 The app posts the page `{ "t": "config" }` when the join secret changes, and `{ "t": "outbox" }` when something was queued.
 
@@ -631,7 +632,7 @@ Tools on the same computer, such as the [Droprr MCP server](../mcp/) that lets A
 { "to": "<device name>", "text": "...", "files": ["<absolute path>", "..."] }
 ```
 
-`to` matches a device name ignoring case. `text`, `files`, or both; files are sent first. Text that is a single `http` or `https` URL, with no spaces or line breaks, is sent as a link. Files must be absolute paths to files (not folders) on this computer. The app delivers it exactly as its Send window would: straight to a computer, over Wi-Fi first and then Tailscale, and to a phone or browser's queue unless the phone is open on this network.
+`to` matches a device name ignoring case. `text`, `files`, or both; files are sent first. Text that is a single `http` or `https` URL, with no spaces or line breaks, is sent as a link. Files must be absolute paths to regular user files (not folders) on this computer: dotfiles and dot-folders (`.ssh`, `.aws`, `.env`, `.git`, …), private key and keystore files (`.pem`, `.key`, `.pfx`, `.p12`, `.ppk`, `.kdbx`, …), OS and app configuration/credential folders (`%APPDATA%`, `%LOCALAPPDATA%`, `~/Library`, `/etc`, … outside temporary directories), Droprr's own data folders, and symlinks resolving into any of them are refused (`400`). The app delivers it exactly as its Send window would: straight to a computer, over Wi-Fi first and then Tailscale, and to a phone or browser's queue unless the phone is open on this network.
 
 The answer: `{ "ok": true, "to": "<device name>", "path": "wifi" | "tailscale" | "queued" }`. Errors use the [usual shape](#errors): `400` for a malformed body, nothing to send, or a file that isn't there; `404` for an unknown device (the message lists the device names); `409` for a computer that isn't paired; `502` when the device couldn't be reached, with the reason.
 
@@ -640,5 +641,5 @@ The answer: `{ "ok": true, "to": "<device name>", "path": "wifi" | "tailscale" |
 - **Binding:** a listener may bind to all interfaces (`0.0.0.0` or `::`) instead of specific addresses, as long as it immediately drops any connection whose source address isn't loopback, in `100.64.0.0/10` (Tailscale IPv4), or in `fd7a:115c:a1e0::/48` (Tailscale IPv6). This helps on platforms where the Tailscale address is hard to find or changes often.
 - **Peer platforms:** a desktop records each peer's `platform` from `POST /pair` or its last successful `/ping`, and its peer editor has an "iPhone" toggle that sets `"platform": "ios"`. When `GET /inbox?for=<name>` arrives with a name that isn't a known peer, the desktop adds it as an `"ios"` peer, so it can be picked as a send target. None of this changes the wire format.
 - **Private endpoints:** an app may add loopback-only endpoints for its own parts, such as the Mac share extension handing items to the Mac app's outbox. They aren't part of this protocol, and other devices must not rely on them. The [local API](#local-api) is the one documented for tools to use.
-- **Windows hardening:** the Windows app stores every token encrypted for the signed-in user (DPAPI), marks received files with the Mark of the Web (`Zone.Identifier`, internet zone), opens only common media, document, and text types directly (anything else is shown in Explorer), and keeps clipboard writes out of clipboard history and cloud clipboard. None of this changes the wire format.
+- **Windows hardening:** the Windows app stores every token encrypted for the signed-in user (DPAPI), marks received files with the Mark of the Web (`Zone.Identifier`, internet zone), neutralizes uploaded Windows shortcut and shell-link extensions (`.lnk`, `.url`, `.scf`, `.library-ms`, `.searchconnector-ms`, `.pif`, `.settingcontent-ms`) so Explorer doesn't parse remote icon paths, opens only common media, document, and text types directly (anything else is shown in Explorer), and keeps clipboard writes out of clipboard history and cloud clipboard. None of this changes the wire format.
 - **Link files:** platforms may save links in their native shortcut format. Windows saves `Link <date time>.url`, and macOS saves `Link <date time>.webloc`.

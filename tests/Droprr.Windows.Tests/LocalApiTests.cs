@@ -122,4 +122,132 @@ public sealed class LocalApiTests : IDisposable
         Assert.Equal("http://127.0.0.1:53400", document.RootElement.GetProperty("url").GetString());
         Assert.Equal("secret2", document.RootElement.GetProperty("token").GetString());
     }
+
+    [Theory]
+    [InlineData(@"C:\Users\alice\.ssh\id_ed25519")]
+    [InlineData(@"C:\Projects\app\.env")]
+    [InlineData(@"C:\Projects\app\.env.local")]
+    [InlineData(@"C:\Users\alice\.aws\credentials")]
+    [InlineData(@"C:\Users\alice\.gnupg\private-keys-v1.d\key.gpg")]
+    [InlineData(@"C:\Users\alice\.kube\config")]
+    [InlineData(@"C:\Projects\app\.git\config")]
+    [InlineData(@"C:\Users\alice\.npmrc")]
+    [InlineData(@"C:\Users\alice\.netrc")]
+    [InlineData(@"C:\Users\alice\Documents\cert.pfx")]
+    [InlineData(@"C:\Users\alice\Documents\server.PEM")]
+    [InlineData(@"C:\Users\alice\Documents\tls.key")]
+    [InlineData(@"C:\Users\alice\Documents\client.p12")]
+    [InlineData(@"C:\Users\alice\Documents\putty.ppk")]
+    [InlineData(@"C:\Users\alice\Documents\vault.kdbx")]
+    [InlineData(@"C:\Users\alice\Documents\signing.jks")]
+    [InlineData(@"C:\Users\alice\Documents\android.keystore")]
+    [InlineData(@"C:\Users\alice\NTUSER.DAT")]
+    [InlineData(@"C:\Users\alice\ntuser.dat.LOG1")]
+    public void Sensitive_dot_paths_keys_and_hives_are_blocked(string path)
+    {
+        Assert.True(LocalApi.IsBlockedLocalPath(path, out var reason), $"Expected blocked: {path}");
+        Assert.NotEmpty(reason);
+
+        var (request, failure) = Parse(Json(new { to = "Phone", files = new[] { path } }));
+        Assert.Null(request);
+        Assert.Equal(403, failure!.Status);
+    }
+
+    [Fact]
+    public void Protected_windows_and_droprr_folders_are_blocked_while_temp_and_normal_files_are_allowed()
+    {
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+
+        string[] blocked =
+        [
+            Path.Combine(appData, "Droprr", "settings.json"),
+            Path.Combine(appData, "Droprr", LocalApi.ConnectionFileName),
+            Path.Combine(appData, "OtherApp", "tokens.json"),
+            Path.Combine(localAppData, "Droprr", "BrowserHost", "IndexedDB", "dtls.db"),
+            Path.Combine(localAppData, "Google", "Chrome", "User Data", "Default", "Login Data"),
+            Path.Combine(Path.GetTempPath(), "Droprr", "Clipboard", "clip.png"),
+            Path.Combine(windir, "win.ini"),
+            Path.Combine(windir, "System32", "drivers", "etc", "hosts"),
+            Path.Combine(programData, "ssh", "ssh_host_ed25519_key"),
+        ];
+
+        foreach (var path in blocked)
+        {
+            Assert.True(LocalApi.IsBlockedLocalPath(path, out var reason), $"Expected blocked: {path}");
+            Assert.NotEmpty(reason);
+            Assert.Equal(403, Parse(Json(new { to = "Phone", files = new[] { path } })).Failure!.Status);
+        }
+
+        // Private-key extensions and dotfiles are still blocked even inside Path.GetTempPath().
+        var tempKey = Path.Combine(_folder, "exported.key");
+        File.WriteAllText(tempKey, "secret");
+        Assert.True(LocalApi.IsBlockedLocalPath(tempKey, out _));
+        Assert.Equal(403, Parse(Json(new { to = "Phone", files = new[] { tempKey } })).Failure!.Status);
+
+        var tempEnv = Path.Combine(_folder, ".env");
+        File.WriteAllText(tempEnv, "TOKEN=1");
+        Assert.True(LocalApi.IsBlockedLocalPath(tempEnv, out _));
+
+        // Normal files and MCP temp files under Path.GetTempPath() are allowed.
+        Assert.False(LocalApi.IsBlockedLocalPath(_file, out _));
+        Assert.False(LocalApi.IsBlockedLocalPath(@"C:\Users\alice\Documents\Q4.report.2026.pdf", out _));
+        var mcpFile = Path.Combine(_folder, "shopping-list.md");
+        File.WriteAllText(mcpFile, "# Groceries");
+        Assert.Null(Parse(Json(new { to = "Phone", files = new[] { mcpFile } })).Failure);
+    }
+
+    [Fact]
+    public void Symlinks_and_junctions_to_blocked_targets_are_refused()
+    {
+        var hiddenDir = Path.Combine(_folder, ".ssh");
+        Directory.CreateDirectory(hiddenDir);
+        var secretFile = Path.Combine(hiddenDir, "id_ed25519");
+        File.WriteAllText(secretFile, "PRIVATE");
+
+        // NTFS directory junctions need no elevated privileges on Windows.
+        if (OperatingSystem.IsWindows())
+        {
+            var junctionDir = Path.Combine(_folder, "innocent-folder");
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                "cmd.exe", $"/c mklink /J \"{junctionDir}\" \"{hiddenDir}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            mklink?.WaitForExit(5000);
+            if (Directory.Exists(junctionDir))
+            {
+                var viaJunction = Path.Combine(junctionDir, "id_ed25519");
+                try
+                {
+                    Assert.True(File.Exists(viaJunction));
+                    Assert.True(LocalApi.IsBlockedLocalPath(viaJunction, out _));
+                    Assert.Equal(403, Parse(Json(new { to = "Phone", files = new[] { viaJunction } })).Failure!.Status);
+                }
+                finally
+                {
+                    // Delete the junction reparse point itself without deleting hiddenDir first.
+                    Directory.Delete(junctionDir, recursive: false);
+                }
+            }
+        }
+
+        // File symbolic link, when the account has SeCreateSymbolicLinkPrivilege / Developer Mode.
+        var symlinkPath = Path.Combine(_folder, "harmless.txt");
+        try
+        {
+            File.CreateSymbolicLink(symlinkPath, secretFile);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+        Assert.True(LocalApi.IsBlockedLocalPath(symlinkPath, out _));
+        Assert.Equal(403, Parse(Json(new { to = "Phone", files = new[] { symlinkPath } })).Failure!.Status);
+    }
 }

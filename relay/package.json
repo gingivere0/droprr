@@ -1,6 +1,7 @@
 {
   "name": "droprr-relay",
   "private": true,
+  "type": "module",
   "description": "Droprr's introduction server: passes WebRTC connection details between a computer and browsers.",
   "scripts": {
     "dev": "wrangler dev",

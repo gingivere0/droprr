@@ -23,6 +23,9 @@ static class LiveUpdate
             ? parent.FullName
             : null;
 
+    // Only non-installed deploy\<version>\ builds watch for newer deployed folders.
+    public static bool IsActive => DeployFolder is not null && !Installer.IsInstalledCopy;
+
     static IEnumerable<DirectoryInfo> ReadyVersions(string deploy) =>
         new DirectoryInfo(deploy).EnumerateDirectories()
             .Where(d => File.Exists(Path.Combine(d.FullName, ReadyMarker)) && File.Exists(Path.Combine(d.FullName, "Droprr.exe")))
@@ -31,7 +34,7 @@ static class LiveUpdate
     // The exe of a ready version newer than this one, if there is one.
     public static string? NewerVersion()
     {
-        if (DeployFolder is not { } deploy || CurrentVersionFolder is not { } current)
+        if (!IsActive || DeployFolder is not { } deploy || CurrentVersionFolder is not { } current)
             return null;
         var currentName = Path.GetFileName(current);
         var newest = ReadyVersions(deploy).LastOrDefault();
@@ -77,7 +80,7 @@ static class LiveUpdate
     // Keeps the two newest versions (one of which is this one) and removes the rest.
     public static void RemoveOldVersions()
     {
-        if (DeployFolder is not { } deploy || CurrentVersionFolder is not { } current)
+        if (!IsActive || DeployFolder is not { } deploy || CurrentVersionFolder is not { } current)
             return;
         var keep = ReadyVersions(deploy).Select(d => d.FullName).TakeLast(2).Append(current).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var folder in new DirectoryInfo(deploy).EnumerateDirectories())

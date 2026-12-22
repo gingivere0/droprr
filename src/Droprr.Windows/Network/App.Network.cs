@@ -65,7 +65,7 @@ public partial class App
         }
         // A nearby device this PC doesn't recognize may be one paired over Tailscale whose id isn't known yet.
         if (LanDiscovery.Devices.Any(d => !Settings.Peers.Any(p => p.Id == d.Id))
-            && Settings.Peers.Any(p => !p.IsPhone && p.Id.Length == 0 && p.Host.Length > 0)
+            && Settings.Peers.Any(p => !p.IsQueueOnly && p.Id.Length == 0 && p.Host.Length > 0)
             && DateTime.UtcNow - _lastLearned > TimeSpan.FromMinutes(2))
             _ = LearnAndMergePeersAsync();
         NearbyChanged?.Invoke();
@@ -182,7 +182,7 @@ public partial class App
 
         using var cancel = new CancellationTokenSource();
         PairCodeWindow? waiting = null;
-        var host = TailscaleNetwork.OwnHost();
+        var host = await TailscaleNetwork.OwnHostAsync();
         var (status, info, error) = await Sender.RequestLanPairAsync(endpoint, fingerprint, DeviceIdentity.Fingerprint(Settings),
             OwnDevice.PairFields(Settings, host, minted, LanListening),
             code => Dispatcher.Invoke(() => waiting = PairCodeWindow.ShowWaiting(device.Name, code, cancel.Cancel)), cancel.Token);

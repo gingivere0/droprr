@@ -9,11 +9,19 @@ namespace Droprr;
 static class FileNames
 {
     const int MaxLength = 150;
+    const string NeutralizedSuffix = ".download";
 
     static readonly HashSet<string> ReservedNames = new(
         new[] { "CON", "PRN", "AUX", "NUL" }
             .Concat(Enumerable.Range(1, 9).SelectMany(i => new[] { $"COM{i}", $"LPT{i}" })),
         StringComparer.OrdinalIgnoreCase);
+
+    // Shell-parsed shortcut and connector types that can trigger automatic Explorer SMB/UNC icon fetches (leaking
+    // NetNTLMv2 hashes when the save folder is viewed) or direct shell execution quirks.
+    static readonly HashSet<string> DangerousShellExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".lnk", ".url", ".scf", ".library-ms", ".searchconnector-ms", ".pif", ".settingcontent-ms",
+    };
 
     // Turns a name chosen by the sender into a safe file name inside the save folder (no paths, no device names).
     public static string Sanitize(string? name)
@@ -59,10 +67,27 @@ static class FileNames
     // A device name from the network, made safe to show and log: Printable, at most 64 characters.
     public static string DeviceName(string? name) => Printable(name ?? "", 64);
 
-    // Opens a new file, adding " (1)", " (2)", and so on instead of overwriting an existing one.
-    public static (FileStream Stream, string Path) CreateUnique(string folder, string? name)
+    // Like Sanitize, and also neutralizes uploaded Windows shell shortcut/connector extensions (for example,
+    // "invoice.lnk" -> "invoice.lnk.download") while leaving internally generated Link <stamp>.url files to use
+    // Sanitize directly.
+    public static string SanitizeUploaded(string? name)
     {
         var clean = Sanitize(name);
+        var extension = Path.GetExtension(clean);
+        if (!DangerousShellExtensions.Contains(extension))
+            return clean;
+        if (clean.Length + NeutralizedSuffix.Length > MaxLength)
+        {
+            var keepStem = Math.Max(1, MaxLength - extension.Length - NeutralizedSuffix.Length);
+            clean = clean[..keepStem] + extension;
+        }
+        return clean + NeutralizedSuffix;
+    }
+
+    // Opens a new file, adding " (1)", " (2)", and so on instead of overwriting an existing one.
+    public static (FileStream Stream, string Path) CreateUnique(string folder, string? name, bool neutralizeShellShortcuts = false)
+    {
+        var clean = neutralizeShellShortcuts ? SanitizeUploaded(name) : Sanitize(name);
         var stem = Path.GetFileNameWithoutExtension(clean);
         var extension = Path.GetExtension(clean);
         for (var i = 0; ; i++)

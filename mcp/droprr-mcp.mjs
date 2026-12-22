@@ -122,7 +122,7 @@ export const TOOLS = [
       required: ["paths"],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   },
   {
     name: "send_file_content",
@@ -144,6 +144,117 @@ export const TOOLS = [
 ];
 
 const ok = (text, structuredContent) => ({ content: [{ type: "text", text }], ...(structuredContent ? { structuredContent } : {}) });
+
+const BLOCKED_EXTENSIONS = new Set([".pem", ".key", ".pfx", ".p12", ".ppk", ".kdbx", ".jks", ".keystore"]);
+
+function cleanPath(p) {
+  return p.replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+$/, "");
+}
+
+function isSameOrInside(target, dir) {
+  if (!dir) return false;
+  const t = cleanPath(target).toLowerCase();
+  const d = cleanPath(dir).toLowerCase();
+  return Boolean(d) && (t === d || t.startsWith(d + "/"));
+}
+
+function checkPathRules(candidatePath, { home, connFile, tmpDirs }) {
+  const norm = cleanPath(candidatePath);
+  const lower = norm.toLowerCase();
+  const segments = norm.split("/").filter((s) => s && !/^[a-zA-Z]:$/.test(s));
+
+  for (const rawSeg of segments) {
+    if (rawSeg.startsWith(".")) {
+      throw new DroprrError(`Refusing to send hidden file or folder: ${candidatePath}`);
+    }
+    const seg = rawSeg.replace(/[. ]+$/, "");
+    if (!seg || seg.startsWith(".")) {
+      throw new DroprrError(`Refusing to send hidden file or folder: ${candidatePath}`);
+    }
+  }
+
+  const fileSeg = (segments.at(-1) || "").replace(/[. ]+$/, "");
+  const lowerFile = fileSeg.toLowerCase();
+  const dot = lowerFile.lastIndexOf(".");
+  if (dot > 0 && BLOCKED_EXTENSIONS.has(lowerFile.slice(dot))) {
+    throw new DroprrError(`Refusing to send private key or credential store: ${candidatePath}`);
+  }
+  if (lowerFile === "ntuser.dat" || lowerFile.startsWith("ntuser.dat.")) {
+    throw new DroprrError(`Refusing to send system credential file: ${candidatePath}`);
+  }
+
+  if (connFile && cleanPath(connFile).toLowerCase() === lower) {
+    throw new DroprrError(`Refusing to send Droprr's own configuration: ${candidatePath}`);
+  }
+  const droprrDirs = [
+    home && join(home, "AppData", "Roaming", "Droprr"),
+    home && join(home, "AppData", "Local", "Droprr"),
+    process.env.APPDATA && join(process.env.APPDATA, "Droprr"),
+    process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, "Droprr"),
+    home && join(home, "Library", "Application Support", "Droprr"),
+    home && join(home, ".config", "Droprr"),
+    process.env.XDG_CONFIG_HOME && join(process.env.XDG_CONFIG_HOME, "Droprr"),
+  ];
+  if (
+    droprrDirs.some((d) => isSameOrInside(norm, d)) ||
+    /(?:^|\/)appdata\/(?:roaming|local)\/droprr(?:\/|$)/.test(lower) ||
+    /(?:^|\/)library\/application support\/droprr(?:\/|$)/.test(lower) ||
+    /(?:^|\/)droprr\/(?:local-api|settings)\.json$/.test(lower)
+  ) {
+    throw new DroprrError(`Refusing to send Droprr's own configuration: ${candidatePath}`);
+  }
+
+  const systemDirs = [
+    process.env.SystemRoot || "C:/Windows",
+    "C:/Windows",
+    "/etc",
+    "/private/etc",
+  ];
+  if (systemDirs.some((d) => isSameOrInside(norm, d))) {
+    throw new DroprrError(`Refusing to send system file: ${candidatePath}`);
+  }
+
+  const inTmp = tmpDirs.some((t) => isSameOrInside(norm, t));
+  if (!inTmp) {
+    const appDataDirs = [
+      process.env.APPDATA,
+      process.env.LOCALAPPDATA,
+      home && join(home, "AppData", "Roaming"),
+      home && join(home, "AppData", "Local"),
+      home && join(home, "Library"),
+    ];
+    if (
+      appDataDirs.some((d) => isSameOrInside(norm, d)) ||
+      /(?:^|\/)appdata\/(?:roaming|local)(?:\/|$)/.test(lower)
+    ) {
+      throw new DroprrError(`Refusing to send application data file: ${candidatePath}`);
+    }
+  }
+}
+
+// Rejects dotfiles, private keys, system/credential directories, Droprr's own state, and symlinks targeting them.
+export async function assertSafeFilePath(filePath) {
+  const resolved = resolve(filePath);
+  const home = homedir();
+  const rawConn = connectionFile();
+  const realConn = await realpath(rawConn).catch(() => null);
+  const rawTmp = tmpdir();
+  const realTmp = await realpath(rawTmp).catch(() => null);
+  const tmpDirs = [rawTmp, realTmp].filter(Boolean);
+
+  checkPathRules(filePath, { home, connFile: rawConn, tmpDirs });
+  checkPathRules(resolved, { home, connFile: rawConn, tmpDirs });
+
+  let real;
+  try {
+    real = await realpath(resolved);
+  } catch (error) {
+    if (error?.code === "ENOENT") throw new DroprrError(`no file at ${filePath}`);
+    throw error;
+  }
+  checkPathRules(real, { home, connFile: realConn || rawConn, tmpDirs });
+  return real;
+}
 
 const handlers = {
   async list_devices() {
@@ -168,13 +279,16 @@ const handlers = {
     if (!Array.isArray(paths) || paths.length === 0) throw new DroprrError("Give at least one file path.");
     const relative = paths.find((p) => typeof p !== "string" || !isAbsolute(p));
     if (relative !== undefined) throw new DroprrError(`Use absolute paths: ${relative}`);
-    const answer = await call("POST", "/local/send", { to: await pickDevice(device), files: paths.map((p) => resolve(p)), text });
+    const safePaths = [];
+    for (const p of paths) safePaths.push(await assertSafeFilePath(p));
+    const answer = await call("POST", "/local/send", { to: await pickDevice(device), files: safePaths, text });
     return ok(describeSend(answer), answer);
   },
 
   async send_file_content({ device, filename, text, base64 }) {
-    const name = typeof filename === "string" ? basename(filename.replaceAll("\\", "/")).trim() : "";
-    if (!name || name === "." || name === "..") throw new DroprrError("Give the file a name, like notes.md.");
+    const rawName = typeof filename === "string" ? basename(filename.replaceAll("\\", "/")).trim() : "";
+    const name = rawName.replace(/^\.+/, "").trim();
+    if (!name) throw new DroprrError("Give the file a name, like notes.md.");
     if ((text === undefined) === (base64 === undefined)) throw new DroprrError("Give either text or base64, not both.");
     const to = await pickDevice(device);
     const folder = await mkdtemp(join(tmpdir(), "droprr-mcp-"));

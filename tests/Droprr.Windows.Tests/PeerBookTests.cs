@@ -264,7 +264,14 @@ public class PeerBookTests
         Assert.Equal(DevicePlatform.Unknown, computer.Platform);
 
         var browser = new Peer { Platform = DevicePlatform.Web };
+        Assert.True(browser.IsQueueOnly);
+        Assert.True(browser.IsBrowser);
         browser.IsPhone = true;
         Assert.Equal(DevicePlatform.Web, browser.Platform);
+
+        var phone = new Peer { Platform = DevicePlatform.IOS };
+        Assert.True(phone.IsQueueOnly);
+        Assert.False(phone.IsBrowser);
+        Assert.False(new Peer { Platform = DevicePlatform.Windows }.IsQueueOnly);
     }
 }

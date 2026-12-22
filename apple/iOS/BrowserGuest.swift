@@ -111,8 +111,17 @@ final class BrowserGuest: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         case .url(let url): items.append(["kind": "url", "content": url.absoluteString])
         case .files(let urls):
             for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if scoped { url.stopAccessingSecurityScopedResource() }
                 let id = files.add(url)
-                items.append(["kind": "file", "out": id, "name": url.lastPathComponent, "type": UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"])
+                items.append([
+                    "kind": "file",
+                    "out": id,
+                    "name": url.lastPathComponent,
+                    "type": UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream",
+                    "size": size,
+                ])
             }
         }
         for var item in items {
@@ -237,12 +246,13 @@ final class BrowserGuest: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         case "text":
             let content = body["content"] as? String ?? ""
             if body["kind"] as? String == "url", let url = URL(string: content), Links.isWeb(url) {
-                onReceive(room, ReceivedItem(kind: .url(url)))
+                onReceive(room, ReceivedItem(kind: .url(url), fromBrowser: true))
             } else {
-                onReceive(room, ReceivedItem(kind: .text(content)))
+                onReceive(room, ReceivedItem(kind: .text(content), fromBrowser: true))
             }
         case "fileStart":
             guard let key = body["key"] as? String else { return }
+            dropIncoming(key: key)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("droprr-browser-\(UUID().uuidString)")
             FileManager.default.createFile(atPath: url.path, contents: nil)
             guard let handle = try? FileHandle(forWritingTo: url) else { return }
@@ -250,7 +260,9 @@ final class BrowserGuest: NSObject, WKScriptMessageHandler, WKNavigationDelegate
         case "filePart":
             guard let key = body["key"] as? String, let part = incoming[key], let text = body["data"] as? String,
                   let data = Data(base64Encoded: text) else { return }
-            part.handle.write(data)
+            try? part.handle.write(contentsOf: data)
+        case "fileAbort":
+            if let key = body["key"] as? String { dropIncoming(key: key) }
         case "fileEnd":
             guard let key = body["key"] as? String, let part = incoming.removeValue(forKey: key) else { return }
             try? part.handle.close()
@@ -259,7 +271,7 @@ final class BrowserGuest: NSObject, WKScriptMessageHandler, WKNavigationDelegate
                 .appendingPathComponent(part.name.isEmpty ? "File" : (part.name as NSString).lastPathComponent)
             try? FileManager.default.createDirectory(at: named.deletingLastPathComponent(), withIntermediateDirectories: true)
             if (try? FileManager.default.moveItem(at: part.url, to: named)) != nil {
-                onReceive(part.room, ReceivedItem(kind: .file(named)))
+                onReceive(part.room, ReceivedItem(kind: .file(named), fromBrowser: true))
             }
         default:
             break
@@ -289,11 +301,49 @@ private final class OutgoingFiles: NSObject, WKURLSchemeHandler {
         var type = "application/octet-stream"
         if path.hasPrefix("/out/") {
             let id = String(path.dropFirst(5)).removingPercentEncoding ?? ""
-            if let url = lock.withLock({ files[id] }) {
-                let scoped = url.startAccessingSecurityScopedResource()
-                data = try? Data(contentsOf: url, options: .mappedIfSafe)
-                if scoped { url.stopAccessingSecurityScopedResource() }
+            guard let fileURL = lock.withLock({ files[id] }), let requestURL = task.request.url else {
+                task.didFailWithError(URLError(.fileDoesNotExist))
+                return
             }
+            let queryItems = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?.queryItems
+            let offsetParam = queryItems?.first(where: { $0.name == "offset" })?.value
+            let lengthParam = queryItems?.first(where: { $0.name == "length" })?.value
+            let scoped = fileURL.startAccessingSecurityScopedResource()
+            defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+            if offsetParam != nil || lengthParam != nil {
+                guard let offset = offsetParam.flatMap(Int64.init), offset >= 0,
+                      let length = lengthParam.flatMap(Int.init), length >= 0,
+                      let handle = try? FileHandle(forReadingFrom: fileURL) else {
+                    task.didFailWithError(URLError(.cannotOpenFile))
+                    return
+                }
+                defer { try? handle.close() }
+                let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                let maxSlice = min(length, 4 << 20)
+                let slice: Data
+                if maxSlice == 0 || offset >= fileSize {
+                    slice = Data()
+                } else {
+                    do {
+                        try handle.seek(toOffset: UInt64(offset))
+                        slice = try handle.read(upToCount: maxSlice) ?? Data()
+                    } catch {
+                        task.didFailWithError(URLError(.cannotDecodeRawData))
+                        return
+                    }
+                }
+                guard let response = HTTPURLResponse(url: requestURL, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                     headerFields: ["Content-Type": "application/octet-stream",
+                                                                    "Content-Length": String(slice.count)]) else {
+                    task.didFailWithError(URLError(.badServerResponse))
+                    return
+                }
+                task.didReceive(response)
+                task.didReceive(slice)
+                task.didFinish()
+                return
+            }
+            data = try? Data(contentsOf: fileURL, options: .mappedIfSafe)
         } else {
             let name = (path as NSString).lastPathComponent
             if let mime = types[name], let url = Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "guest") {

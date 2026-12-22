@@ -79,6 +79,9 @@ struct PeerEditor: View {
     enum Field { case name, token }
     @FocusState private var focused: Field?
     @State private var showToken = false
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     #if os(iOS)
     @Environment(\.pairWithCode) private var pairWithCode
     @State private var scanning = false
@@ -102,16 +105,16 @@ struct PeerEditor: View {
                 #if os(macOS)
                 if isNew {
                     Section {
-                        HStack {
-                            Spacer()
-                            PairingQRCode(settings: DroprrSettings.shared, size: 170)
-                            Spacer()
+                        Button {
+                            done(nil)
+                            openWindow(id: "pair")
+                        } label: {
+                            Label("Show QR code to pair a phone", systemImage: "qrcode")
                         }
-                        .padding(.vertical, Space.sm)
                     } header: {
                         Text("Pair a phone")
                     } footer: {
-                        Text("Scan this with the Camera app or Droprr on your iPhone. It adds itself here. To add a computer, fill in its details below.")
+                        Text("Opens a pairing QR code for your iPhone or browser. To add a computer, fill in its details below.")
                     }
                 }
                 #endif

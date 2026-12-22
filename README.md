@@ -35,7 +35,7 @@ Then, on the computer, choose **Add a device** (the plus after the device tiles 
 - **Received history.** Recent items appear in the Send window and the tray's **Recent** menu on Windows, in the menu bar panel and the Send window on the Mac, and in the **Received** tab on the iPhone, so you can open them again. On Windows, each one also has buttons to copy it or show it in its folder. **Clear all** (**Clear** on the iPhone) empties the list; the files stay in their folder.
 - **Save folder.** Files are saved to a `Droprr` folder in Downloads on computers, and to the app's Received folder (visible in the Files app) on the iPhone. On Windows, Settings can change the save folder. On the Mac, **Settings › Receiving › Save to** has **Choose…** to pick another folder, and **Use Downloads** to go back.
 - **Phone inbox.** Items for an iPhone queue on the computer, with an "N waiting" badge on the iPhone's device tile that you can click to clear them.
-- **Clipboard.** Received text and links are copied to the clipboard, and **Auto-copy received items to clipboard** copies files and images too. On Windows, these copies are kept out of clipboard history and cloud clipboard.
+- **Clipboard.** Received text and links from your own paired apps are copied to the clipboard, and **Auto-copy received items to clipboard** copies files and images too (items sent from a browser aren't copied automatically, so a connected guest page can't overwrite your clipboard; you can still copy them from Received). On Windows, these copies are kept out of clipboard history and cloud clipboard.
 - **Looks.** Out of the box, every device uses **Light** mode, the **Atelier** style, and the **Sage** theme. You can change all three in Settings.
 - **Styles.** Four window styles, the same on every device: **Material You** (tonal surfaces and big rounded shapes), **Clay** (soft, puffy 3D shapes), **Spatial** (dark frosted glass, always dark), and **Atelier** (ivory paper and serif titles, the default).
 - **Color themes.** Six themes: Graphite & Lime, Sunset, Cherry, Rose Gold, Sage (the default), and Olive & Mustard. The app's icons (the tray or menu bar icon, title bars, and the iPhone home screen) follow the theme.
@@ -100,7 +100,7 @@ To build without deploying, run `dotnet build` in the repo root.
 
 **Mac:** Droprr lives in the menu bar. Its panel shows your devices, recent received items, and a QR button for pairing a phone. The Send window sends files, text, and the clipboard. Settings has the same options as on Windows, including **Open at login** and the save folder.
 
-**iPhone:** the app has **Send**, **Received**, and **Settings** tabs. Send the clipboard, photos, files, or text to a computer, or to another iPhone with **Show QR code** in Settings. Received items are collected each time the app opens. To send from another app, choose Droprr in the share sheet, then tap a computer.
+**iPhone:** the app has **Send**, **Received**, and **Settings** tabs. Send the clipboard, photos, files, or text to a computer, or to another iPhone (paired over Wi-Fi while Droprr is open on both, or with **Show QR code** in Settings). Received items are collected each time the app opens. To send from another app, choose Droprr in the share sheet, then tap a device.
 
 See [apple/README.md](apple/README.md) for details.
 
@@ -145,7 +145,7 @@ It has four tools:
 | --- | --- |
 | `list_devices` | Lists the devices this computer can send to. |
 | `send_text` | Sends text or a link. A single `http(s)` link arrives as a link. |
-| `send_files` | Sends files from this computer, by absolute path. |
+| `send_files` | Sends regular user files from this computer, by absolute path (dotfiles, private keys, and OS/app credential folders are refused). |
 | `send_file_content` | Makes a file from text or base64 content the assistant wrote, and sends it. |
 
 **Set it up:**

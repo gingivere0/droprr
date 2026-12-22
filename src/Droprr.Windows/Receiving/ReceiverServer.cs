@@ -19,7 +19,7 @@ namespace Droprr;
 
 public enum ItemKind { File, Text, Url }
 
-public sealed record ReceivedItem(ItemKind Kind, string Display, string? Path, string? Content);
+public sealed record ReceivedItem(ItemKind Kind, string Display, string? Path, string? Content, bool FromBrowser = false);
 
 public sealed record TransferProgress(Guid Id, long Received, long? Total, bool Done);
 
@@ -41,8 +41,15 @@ sealed partial class ReceiverServer : IAsyncDisposable
 
     // The peer whose device token authenticated the request; absent for the main token.
     const string DevicePeerKey = "droprr.devicePeer";
+    const string BrowserPeerKey = "droprr.browserPeer";
 
     static string? DevicePeer(HttpContext context) => context.Items[DevicePeerKey] as string;
+
+    bool IsFromBrowser(HttpContext context) =>
+        context.Items[WebCookie] is string
+        || context.Items[BrowserPeerKey] is true
+        || (DevicePeer(context) is { } peerName
+            && Settings.Peers.Find(p => p.IsBrowser && p.Name.Trim().Equals(peerName.Trim(), StringComparison.OrdinalIgnoreCase)) is not null);
 
     // Set when POST /pair authenticated with the one code's join secret instead of a token.
     const string JoinKey = "droprr.join";
@@ -75,7 +82,7 @@ sealed partial class ReceiverServer : IAsyncDisposable
     {
         TailscaleAddresses = TailscaleNetwork.FindAddresses();
         if (TailscaleAddresses.Count > 0)
-            _ = Task.Run(() => _magicDns = TailscaleNetwork.MagicDnsName());
+            _ = Task.Run(async () => _magicDns = await TailscaleNetwork.MagicDnsNameAsync());
         var port = Settings.Port;
         var tlsPort = TlsPort;
         var lan = Settings.LocalNetwork && !WithoutLan && tlsPort <= 65535 && (LoopbackOnly || LanFirewall.HasRule(tlsPort));
@@ -196,11 +203,15 @@ sealed partial class ReceiverServer : IAsyncDisposable
                 devicePeer = null;
                 context.Items[JoinKey] = true;
             }
-            else if (!TryAuthenticate(context.Request, out devicePeer))
+            else if (!TryAuthenticate(context, certificate is not null && context.Connection.LocalPort == tlsPort, out devicePeer, out var isBrowserPeer))
             {
                 context.Response.Headers.WWWAuthenticate = "Bearer";
                 await Error("unauthorized", StatusCodes.Status401Unauthorized).ExecuteAsync(context);
                 return;
+            }
+            else if (isBrowserPeer)
+            {
+                context.Items[BrowserPeerKey] = true;
             }
             if (devicePeer is not null)
                 context.Items[DevicePeerKey] = devicePeer;
@@ -234,20 +245,31 @@ sealed partial class ReceiverServer : IAsyncDisposable
     }
 
     // Accepts the main token or any peer's device token, comparing against every one in constant time.
-    // devicePeer names the peer whose device token matched, or is null for the main token.
-    bool TryAuthenticate(HttpRequest request, out string? devicePeer)
+    // devicePeer names the peer whose device token matched, or is null for the main token. Over the HTTPS LAN
+    // listener, a non-browser peer with a pinned certificate must also present that certificate.
+    bool TryAuthenticate(HttpContext context, bool isTlsListener, out string? devicePeer, out bool isBrowser)
     {
         devicePeer = null;
-        var header = request.Headers.Authorization.ToString();
+        isBrowser = false;
+        var header = context.Request.Headers.Authorization.ToString();
         if (!header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
             return false;
         var given = Encoding.UTF8.GetBytes(header["Bearer ".Length..].Trim());
         var settings = Settings;
+        var clientFingerprint = isTlsListener ? ClientFingerprint(context) : null;
         var main = Matches(given, settings.Token);
         foreach (var peer in settings.Peers)
         {
-            if (Matches(given, peer.AcceptToken))
-                devicePeer ??= peer.Name;
+            if (!Matches(given, peer.AcceptToken))
+                continue;
+            if (isTlsListener && !peer.IsBrowser && peer.Fingerprint.Length == 64
+                && (clientFingerprint is null || !MatchesHex(clientFingerprint, peer.Fingerprint)))
+                continue;
+            if (devicePeer is null)
+            {
+                devicePeer = peer.Name;
+                isBrowser = peer.IsBrowser;
+            }
         }
         foreach (var (token, peerName) in _pendingTokens)
         {
@@ -255,9 +277,18 @@ sealed partial class ReceiverServer : IAsyncDisposable
                 devicePeer ??= peerName;
         }
         if (main)
+        {
             devicePeer = null;
+            isBrowser = false;
+        }
         return main || devicePeer is not null;
     }
+
+    static bool MatchesHex(string a, string b) =>
+        a.Length == b.Length
+        && CryptographicOperations.FixedTimeEquals(
+            Encoding.ASCII.GetBytes(a.ToLowerInvariant()),
+            Encoding.ASCII.GetBytes(b.ToLowerInvariant()));
 
     // Device tokens offered in a LAN pairing this PC started, accepted while it's in progress (the device may call
     // back before it answers): token -> the name the peer will be saved under.

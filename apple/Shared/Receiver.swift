@@ -7,8 +7,9 @@ protocol OutboxServing: AnyObject {
     /// JSON-ready items, oldest first: for the peer with `peerID` when the request used that peer's
     /// device token, otherwise for the named phone (main token). May register an unknown phone as a peer.
     func list(for deviceName: String?, peerID: UUID?, from remoteHost: String?) -> [[String: Any]]
-    /// With a `peerID`, only that peer's items are visible.
-    func file(id: String, peerID: UUID?) -> (url: URL, name: String, mimeType: String)?
+    /// With a `peerID`, only that peer's items are visible. Text and link items return in-memory UTF-8 `data`
+    /// without writing temporary files; file items return their stored `url`.
+    func file(id: String, peerID: UUID?) -> (url: URL?, data: Data?, name: String, mimeType: String)?
     func remove(id: String, peerID: UUID?) -> Bool
     /// Queues already-received items for the phone peer with this id (Mac share extension hand-off).
     func enqueue(_ items: [ReceivedItem], forPeerID id: String) throws
@@ -81,6 +82,7 @@ struct ReceivedItem: Identifiable {
     var id = UUID()
     let kind: Kind
     var date = Date()
+    var fromBrowser = false
 
     var title: String {
         switch kind {
@@ -309,11 +311,20 @@ final class DroprrReceiver {
     }
 
     /// Which token authorized the request: the main token or a paired device's token.
+    /// On the protocol-2 HTTPS listener, non-browser device tokens are bound to the peer's pinned 64-hex client cert.
     func authorization(_ request: HTTPServer.Request) -> DroprrSettings.Authorization? {
         if let token = cookieToken(request) { return settings.authorize(token) }
         let header = (request.header("authorization") ?? "").trimmingCharacters(in: .whitespaces)
         guard header.lowercased().hasPrefix("bearer ") else { return nil }
-        return settings.authorize(String(header.dropFirst(7)).trimmingCharacters(in: .whitespaces))
+        guard let auth = settings.authorize(String(header.dropFirst(7)).trimmingCharacters(in: .whitespaces)) else {
+            return nil
+        }
+        if request.secure, !request.browserPort, case .device(let id) = auth,
+           let info = settings.deviceAuthInfo(id), !info.web,
+           let pinned = info.fingerprint, pinned.count == 64 {
+            guard request.clientFingerprint?.lowercased() == pinned.lowercased() else { return nil }
+        }
+        return auth
     }
 
     func handleInbox(_ request: HTTPServer.Request, _ route: Route, _ outbox: OutboxServing) -> HTTPServer.Response {
@@ -335,7 +346,7 @@ final class DroprrReceiver {
             return outbox.remove(id: id, peerID: peerID) ? .json(200, ["ok": true]) : notFound
         }
         guard let file = outbox.file(id: id, peerID: peerID) else { return notFound }
-        var response = HTTPServer.Response(status: 200, body: Data(), contentType: file.mimeType)
+        var response = HTTPServer.Response(status: 200, body: file.data ?? Data(), contentType: file.mimeType)
         response.file = file.url
         if route.query["inline"] == "1", Self.inlineTypes.contains(file.mimeType.lowercased()) {
             // The page's View button: shown in place, sandboxed, and never as HTML or SVG.
@@ -400,8 +411,12 @@ final class DroprrReceiver {
                                "platform": DroprrSettings.platform, "protocol": 2].merging(settings.identityFields(includeLAN: false)) { a, _ in a })
         }
         do {
-            let items = try receive(request, into: inbox)
+            let fromBrowser = isBrowserRequest(request)
+            var items = try receive(request, into: inbox)
             guard !items.isEmpty else { throw Failure(400, "no items") }
+            if fromBrowser {
+                for i in items.indices { items[i].fromBrowser = true }
+            }
             for case .file(let url) in items.map(\.kind) { Links.quarantine(url) }
             let onItem = self.onItem
             DispatchQueue.main.async { items.forEach(onItem) }
@@ -430,7 +445,8 @@ final class DroprrReceiver {
 
     // LAN pairing state (ReceiverPairing.swift).
     let pairLock = NSLock()
-    var pairSession: PairSession?
+    var pairSessions: [String: PairSession] = [:]
+    var pairPrompting = false
     var pairStrikes: [String: [Date]] = [:]
 }
 

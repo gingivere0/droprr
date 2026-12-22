@@ -112,7 +112,7 @@ public partial class SettingsWindow : Wpf.Ui.Controls.FluentWindow
         }
         if ((sender as FrameworkElement)?.DataContext is not Peer peer)
             return;
-        if (peer.IsPhone && peer.Token.Length == 0)
+        if (peer.IsQueueOnly && peer.Token.Length == 0)
         {
             TestResult.Text = peer.IsBrowser
                 ? $"{peer.Name}: browsers collect items while the Droprr page is open."
@@ -125,7 +125,7 @@ public partial class SettingsWindow : Wpf.Ui.Controls.FluentWindow
         try
         {
             var (ok, text) = await Sender.TestAsync(peer, cancel.Token);
-            TestResult.Text = !ok && peer.IsPhone
+            TestResult.Text = !ok && peer.IsQueueOnly
                 ? $"{peer.Name} isn't open on this Wi-Fi right now. Items you send wait here until it opens Droprr."
                 : $"{peer.Name}: {text}";
         }
@@ -207,13 +207,14 @@ public partial class SettingsWindow : Wpf.Ui.Controls.FluentWindow
 
     void OnDevicePaired(Peer paired)
     {
-        var existing = _peers.FirstOrDefault(p => p.Name.Trim().Equals(paired.Name.Trim(), StringComparison.OrdinalIgnoreCase));
+        var row = paired.Clone();
+        var existing = _peers.FirstOrDefault(p => p.Name.Trim().Equals(row.Name.Trim(), StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
-            _peers[_peers.IndexOf(existing)] = paired;
+            _peers[_peers.IndexOf(existing)] = row;
         else
-            _peers.Add(paired);
+            _peers.Add(row);
         ShowPeers();
-        _savedName[paired] = paired.Name;
+        _savedName[row] = row.Name;
     }
 
     void ShowToken()
@@ -471,7 +472,7 @@ public partial class SettingsWindow : Wpf.Ui.Controls.FluentWindow
             return;
         }
         // A computer paired over Wi-Fi may have no Tailscale host.
-        if (_peers.Any(p => string.IsNullOrWhiteSpace(p.Name) || (!p.IsPhone && string.IsNullOrWhiteSpace(p.Host) && p.Fingerprint.Length == 0)))
+        if (_peers.Any(p => string.IsNullOrWhiteSpace(p.Name) || (!p.IsQueueOnly && string.IsNullOrWhiteSpace(p.Host) && p.Fingerprint.Length == 0)))
         {
             Error.Text = "Each device needs a name, and computers need a Tailscale host unless they were paired over Wi-Fi.";
             return;
@@ -482,7 +483,7 @@ public partial class SettingsWindow : Wpf.Ui.Controls.FluentWindow
         _settings.SaveFolder = string.IsNullOrWhiteSpace(SaveFolder.Text) ? null : SaveFolder.Text.Trim();
         // Computers that are new or have a new token get paired properly once saved (see App.PairWithComputersAsync).
         var toPair = _peers
-            .Where(p => !p.IsPhone && p.Token.Length > 0 && p.Host.Length > 0)
+            .Where(p => !p.IsQueueOnly && p.Token.Length > 0 && p.Host.Length > 0)
             .Where(p => _originalTokens.TryGetValue(p.Name.Trim(), out var before) ? before != p.Token : true)
             .Select(p => p.Name)
             .ToList();

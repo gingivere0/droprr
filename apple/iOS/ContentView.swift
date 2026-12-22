@@ -185,7 +185,9 @@ private struct SendTab: View {
     private var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasStaged: Bool { clipboard != nil || !photos.isEmpty || !files.isEmpty || !trimmedText.isEmpty }
 
-    private var desktops: [Peer] { model.settings.peers.filter { !$0.isPhone } }
+    private var desktops: [Peer] {
+        model.settings.peers.filter { !$0.isPhone || !($0.token ?? "").isEmpty }
+    }
     private var peer: Peer? {
         desktops.first { $0.id == peerID } ?? desktops.first { $0.id == model.settings.lastPeerID } ?? desktops.first
     }
@@ -250,7 +252,9 @@ private struct SendTab: View {
         .onChange(of: model.justAdded) { _, id in if let id { peerID = id } }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
-            Motion.perform { files = urls.compactMap(Self.copyToTemp) }
+            let copied = urls.compactMap(Self.copyToTemp)
+            clearPickedFiles()
+            Motion.perform { files = copied }
         }
     }
 
@@ -359,8 +363,9 @@ private struct SendTab: View {
             VStack(spacing: 22) {
                 ActionCard(title: "Clipboard", symbol: "doc.on.clipboard.fill",
                            detail: clipboard.map(\.label), selected: clipboard != nil,
-                           onClear: { clipboard = nil }) {
+                           onClear: { clearClipboardTemp(); clipboard = nil }) {
                     if clipboard != nil {
+                        clearClipboardTemp()
                         clipboard = nil
                     } else if let payload = model.clipboardPayload() {
                         clipboard = payload
@@ -371,7 +376,7 @@ private struct SendTab: View {
                 .frame(height: 119)
                 ActionCard(title: "Files", symbol: "folder.fill",
                            detail: files.isEmpty ? nil : "\(files.count) selected", selected: !files.isEmpty,
-                           onClear: { files = [] }) {
+                           onClear: { clearPickedFiles(); files = [] }) {
                     importing = true
                 }
                 .frame(height: 119)
@@ -442,10 +447,22 @@ private struct SendTab: View {
         }
     }
 
+    private func clearPickedFiles() {
+        for file in files { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+    }
+
+    private func clearClipboardTemp() {
+        if case .files(let urls) = clipboard {
+            for url in urls where url.deletingLastPathComponent().lastPathComponent.hasPrefix("droprr-clip-") {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            }
+        }
+    }
+
     private func sendStaged(to peer: Peer) async {
         var payloads: [SendPayload] = []
         if !trimmedText.isEmpty {
-            if let url = URL(string: trimmedText), let scheme = url.scheme, ["http", "https"].contains(scheme.lowercased()) {
+            if let url = Links.singleWebURL(trimmedText) {
                 payloads.append(.url(url))
             } else {
                 payloads.append(.text(text))
@@ -464,7 +481,8 @@ private struct SendTab: View {
         // Photo exports are temporary copies; picked files are kept until they're sent.
         for file in exported { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         if sent {
-            for file in files { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+            clearPickedFiles()
+            clearClipboardTemp()
             Motion.perform {
                 text = ""
                 clipboard = nil

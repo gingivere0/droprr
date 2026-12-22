@@ -5,6 +5,8 @@
 
 (function (global) {
   const CHUNK = 16 * 1024;
+  const STREAM_BATCH = 512 * 1024;
+  const BLOB_COMPACT_CHUNKS = 64;
   const HIGH_WATER = 1024 * 1024;
   const ICE_SERVERS = [{ urls: "stun:stun.cloudflare.com:3478" }];
   // How long a sender waits for "saved" or "failed" once it has sent an item. The other side answers every item,
@@ -26,13 +28,29 @@
     return base64url(crypto.getRandomValues(new Uint8Array(bytes)));
   }
 
-  // The SHA-256 DTLS fingerprint in an SDP ("a=fingerprint:sha-256 AB:CD:…") as base64url, or null.
+  const SDP_FINGERPRINT_ATTR = /^\s*a=fingerprint\b/i;
+  const SDP_SHA256_FINGERPRINT = /^a=fingerprint:sha-256 ([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){31})\s*$/i;
+
+  // The SHA-256 DTLS fingerprint in an SDP ("a=fingerprint:sha-256 AB:CD:…") as base64url, or null when missing,
+  // non-SHA-256, malformed, or not identical across every a=fingerprint line in the SDP.
   function sdpFingerprint(sdp) {
-    const match = /a=fingerprint:sha-256 ([0-9A-Fa-f:]+)/.exec(sdp || "");
-    if (!match) return null;
-    const hex = match[1].replace(/:/g, "");
-    if (hex.length !== 64) return null;
-    return base64url(Uint8Array.from(hex.match(/../g), (h) => parseInt(h, 16)));
+    if (typeof sdp !== "string") return null;
+    let found = null;
+    for (const line of sdp.split(/\r\n|\r|\n/)) {
+      if (!SDP_FINGERPRINT_ATTR.test(line)) continue;
+      const match = SDP_SHA256_FINGERPRINT.exec(line);
+      if (!match) return null;
+      const fp = base64url(Uint8Array.from(match[1].split(":"), (h) => parseInt(h, 16)));
+      if (found !== null && found !== fp) return null;
+      found = fp;
+    }
+    return found;
+  }
+
+  function verifySdpFingerprint(sdp, expectedPrefix) {
+    if (typeof expectedPrefix !== "string" || expectedPrefix.length < 22) return false;
+    const fp = sdpFingerprint(sdp);
+    return fp !== null && fp.startsWith(expectedPrefix);
   }
 
   // Same length and same characters, without stopping at the first difference.
@@ -74,9 +92,9 @@
       ws.onclose = (event) => {
         clearInterval(this.ping);
         this.onClose?.(event.code);
-        // Refused, or replaced by a newer connection from the same computer: don't fight it.
-        if (!this.closed && event.code !== 4003 && event.code !== 4000) {
-          setTimeout(() => this.connect(), this.delay);
+        // Refused, unauthorized, or replaced by a newer connection from the same computer: don't fight it.
+        if (!this.closed && event.code !== 4003 && event.code !== 4001 && event.code !== 4000) {
+          this.timer = setTimeout(() => this.connect(), this.delay);
           this.delay = Math.min(this.delay * 2, 30000);
         }
       };
@@ -88,8 +106,115 @@
 
     close() {
       this.closed = true;
+      clearInterval(this.ping);
+      clearTimeout(this.timer);
       this.ws?.close();
     }
+  }
+
+  const v2Relays = new Set();
+
+  // Host connection to the relay: joins /host/<22-char-room> and proves knowledge of the host key in the first
+  // message ({ t: "auth", key } -> { t: "authed" }), keeping the secret key out of URLs. Falls back to /host/<key>
+  // only if an older deployed Worker rejects /host/<room> before opening and v2 auth has never succeeded yet.
+  class HostRelaySocket {
+    constructor(relayBase, key, { onMessage, onOpen, onClose, keepalive = false } = {}) {
+      this.relayBase = String(relayBase || "").replace(/\/+$/, "");
+      this.key = key;
+      this.onMessage = onMessage;
+      this.onOpen = onOpen;
+      this.onClose = onClose;
+      this.keepalive = keepalive;
+      this.closed = false;
+      this.delay = 1000;
+      this.room = null;
+      this.v2 = v2Relays.has(this.relayBase);
+      this.legacy = false;
+      this.authed = false;
+      this.attempt = 0;
+      this.connect();
+    }
+
+    async connect() {
+      if (this.closed) return;
+      const attempt = ++this.attempt;
+      if (!this.room) {
+        const digest = await crypto.subtle.digest("SHA-256", fromBase64url(this.key));
+        if (this.closed || this.attempt !== attempt) return;
+        this.room = base64url(digest).slice(0, 22);
+      }
+      const useLegacy = this.legacy;
+      const url = useLegacy ? `${this.relayBase}/host/${this.key}` : `${this.relayBase}/host/${this.room}`;
+      const ws = new WebSocket(url);
+      this.ws = ws;
+      this.authed = false;
+      let opened = false;
+
+      ws.onopen = () => {
+        if (this.closed || this.ws !== ws) return;
+        opened = true;
+        if (useLegacy) {
+          this.authed = true;
+          this.delay = 1000;
+          if (this.keepalive) this.ping = setInterval(() => ws.readyState === 1 && ws.send("ping"), 30000);
+          this.onOpen?.();
+        } else {
+          ws.send(JSON.stringify({ t: "auth", key: this.key }));
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (this.closed || this.ws !== ws) return;
+        if (event.data === "pong") return;
+        let data;
+        try { data = JSON.parse(event.data); } catch { return; }
+        if (!useLegacy && !this.authed) {
+          if (data?.t === "authed") {
+            this.authed = true;
+            this.v2 = true;
+            v2Relays.add(this.relayBase);
+            this.delay = 1000;
+            clearInterval(this.ping);
+            if (this.keepalive) this.ping = setInterval(() => ws.readyState === 1 && ws.send("ping"), 30000);
+            this.onOpen?.();
+          }
+          return;
+        }
+        if (data?.t === "authed") return;
+        this.onMessage?.(data);
+      };
+
+      ws.onclose = (event) => {
+        if (this.ws === ws) clearInterval(this.ping);
+        this.authed = false;
+        if (this.closed || this.ws !== ws) return;
+        if (!useLegacy && !opened && !this.v2 && !v2Relays.has(this.relayBase)) {
+          this.legacy = true;
+          this.connect();
+          return;
+        }
+        this.onClose?.(event.code);
+        if (event.code !== 4000 && event.code !== 4001 && event.code !== 4003) {
+          this.timer = setTimeout(() => this.connect(), this.delay);
+          this.delay = Math.min(this.delay * 2, 30000);
+        }
+      };
+    }
+
+    send(data) {
+      if (this.ws?.readyState === 1 && this.authed) this.ws.send(JSON.stringify(data));
+    }
+
+    close() {
+      this.closed = true;
+      clearInterval(this.ping);
+      clearTimeout(this.timer);
+      this.ws?.close();
+    }
+  }
+
+  function connectHost(relayBase, key, options) {
+    return new HostRelaySocket(relayBase, key, options);
   }
 
   // Items over an open "droprr" data channel, in both directions, one at a time each way.
@@ -98,23 +223,29 @@
   //   reply: { t: "saved", id } or { t: "failed", id, e }
   // Anything else (hello, welcome, …) goes to onControl. Until accepting() is true (the computer side: until the
   // browser's hello was accepted), items and file chunks are ignored, so nothing piles up in memory unasked.
-  // Receiving is idle (incoming is null) or collecting one file; every file that starts gets exactly one reply, even
-  // when another one interrupts it or its "done" doesn't match.
+  // Receiving is idle (incoming is null) or collecting/streaming one file; every file that starts gets exactly one
+  // reply, even when another one interrupts it or its "done" doesn't match.
   class Link {
-    constructor(channel, { onControl, onItem, onProgress, onClose, accepting = () => true } = {}) {
+    constructor(channel, { onControl, onItem, onFileStream, onProgress, onClose, accepting = () => true } = {}) {
       this.channel = channel;
       this.onControl = onControl;
       this.onItem = onItem;
+      this.onFileStream = onFileStream;
       this.onProgress = onProgress;
       this.onClose = onClose;
       this.accepting = accepting;
       this.incoming = null;
+      this.failedId = null;
       this.waiting = new Map();
       this.queue = Promise.resolve();
+      this.inQueue = Promise.resolve();
       channel.binaryType = "arraybuffer";
       channel.bufferedAmountLowThreshold = HIGH_WATER / 4;
-      channel.onmessage = (event) => this.receive(event.data);
+      channel.onmessage = (event) => this.onMessage(event.data);
       channel.onclose = () => {
+        const active = this.incoming;
+        this.incoming = null;
+        if (active) this.abortIncoming(active);
         for (const { reject } of this.waiting.values()) reject(new Error("disconnected"));
         this.waiting.clear();
         this.onClose?.();
@@ -129,57 +260,162 @@
       if (this.open) this.channel.send(JSON.stringify(message));
     }
 
-    async receive(data) {
-      if (typeof data !== "string") {
-        const item = this.incoming;
-        if (!item || !this.accepting()) return;
-        // More than the file said it was: refuse it rather than keep collecting.
-        if (item.received + data.byteLength > item.size) {
-          this.incoming = null;
-          this.control({ t: "failed", id: item.id, e: "too large" });
+    async abortIncoming(item) {
+      if (!item?.writer || item.aborted) return;
+      item.aborted = true;
+      try { await item.writer.abort?.(); } catch { /* best effort */ }
+    }
+
+    onMessage(data) {
+      if (typeof data === "string") {
+        let message;
+        try { message = JSON.parse(data); } catch { return; }
+        if (!message || typeof message !== "object") return;
+        if (message.t === "saved" || message.t === "failed") {
+          const waiter = this.waiting.get(message.id);
+          this.waiting.delete(message.id);
+          if (message.t === "saved") waiter?.resolve();
+          else waiter?.reject(new Error(message.e || "the other side couldn't save it"));
           return;
         }
-        item.parts.push(data);
-        item.received += data.byteLength;
-        this.onProgress?.({ direction: "in", id: item.id, name: item.name, done: item.received, total: item.size });
+        const run = () => this.receiveMessage(message);
+        this.inQueue = this.inQueue.then(run, run).catch(() => {});
         return;
       }
-      let message;
-      try { message = JSON.parse(data); } catch { return; }
-      if (!message || typeof message !== "object") return;
+      const run = () => this.receiveChunk(data);
+      this.inQueue = this.inQueue.then(run, run).catch(() => {});
+    }
+
+    async receiveChunk(data) {
+      const item = this.incoming;
+      if (!item || !this.accepting()) return;
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      // More than the file said it was: refuse it rather than keep collecting.
+      if (item.received + bytes.byteLength > item.size) {
+        this.incoming = null;
+        this.failedId = item.id;
+        await this.abortIncoming(item);
+        this.control({ t: "failed", id: item.id, e: "too large" });
+        return;
+      }
+      item.received += bytes.byteLength;
+      if (item.writer) {
+        try {
+          let offset = 0;
+          while (offset < bytes.byteLength) {
+            const space = item.buffer.length - item.buffered;
+            const take = Math.min(space, bytes.byteLength - offset);
+            item.buffer.set(bytes.subarray(offset, offset + take), item.buffered);
+            item.buffered += take;
+            offset += take;
+            if (item.buffered === STREAM_BATCH) {
+              const batch = item.buffer;
+              item.flushed += batch.byteLength;
+              item.buffer = new Uint8Array(Math.min(STREAM_BATCH, item.size - item.flushed));
+              item.buffered = 0;
+              await item.writer.write(batch);
+            }
+          }
+        } catch (error) {
+          if (this.incoming === item) this.incoming = null;
+          this.failedId = item.id;
+          await this.abortIncoming(item);
+          this.control({ t: "failed", id: item.id, e: String(error?.message || error).slice(0, 200) });
+          return;
+        }
+      } else {
+        item.parts.push(data);
+        item.chunks++;
+        if (item.chunks % BLOB_COMPACT_CHUNKS === 0) {
+          item.parts = [new Blob(item.parts, { type: item.type })];
+        }
+      }
+      this.onProgress?.({ direction: "in", id: item.id, name: item.name, done: item.received, total: item.size });
+    }
+
+    async receiveMessage(message) {
       if (["text", "file", "done"].includes(message.t) && !this.accepting()) return;
       switch (message.t) {
         case "text":
           this.deliver({ id: message.id, kind: message.kind === "url" ? "url" : "text", content: String(message.content ?? "") });
           break;
-        case "file":
-          if (this.incoming) this.control({ t: "failed", id: this.incoming.id, e: "interrupted" });
-          this.incoming = {
-            id: message.id, name: String(message.name || "File"), size: Number(message.size) || 0,
-            type: String(message.type || "application/octet-stream"), parts: [], received: 0,
-          };
+        case "file": {
+          const prev = this.incoming;
+          this.incoming = null;
+          this.failedId = null;
+          if (prev) {
+            await this.abortIncoming(prev);
+            this.control({ t: "failed", id: prev.id, e: "interrupted" });
+          }
+          const size = Number(message.size ?? 0);
+          if (!Number.isSafeInteger(size) || size < 0) {
+            this.failedId = message.id;
+            this.control({ t: "failed", id: message.id, e: "invalid size" });
+            return;
+          }
+          const name = String(message.name || "File");
+          const type = String(message.type || "application/octet-stream");
+          if (this.onFileStream) {
+            let writer;
+            try {
+              writer = await this.onFileStream({ id: message.id, name, size, type });
+            } catch (error) {
+              this.failedId = message.id;
+              this.control({ t: "failed", id: message.id, e: String(error?.message || error).slice(0, 200) });
+              return;
+            }
+            const item = {
+              id: message.id, name, size, type, received: 0,
+              writer, flushed: 0, buffered: 0, buffer: new Uint8Array(Math.min(STREAM_BATCH, size)), aborted: false,
+            };
+            if (!this.open) {
+              await this.abortIncoming(item);
+              return;
+            }
+            this.incoming = item;
+          } else {
+            this.incoming = { id: message.id, name, size, type, parts: [], chunks: 0, received: 0 };
+          }
           break;
+        }
         case "done": {
           const item = this.incoming;
           this.incoming = null;
-          if (!item || item.id !== message.id) {
-            if (item) this.control({ t: "failed", id: item.id, e: "incomplete" });
+          if (!item) {
+            if (this.failedId !== null && this.failedId === message.id) {
+              this.failedId = null;
+              return;
+            }
+            this.control({ t: "failed", id: message.id, e: "unknown file" });
+            return;
+          }
+          if (item.id !== message.id) {
+            await this.abortIncoming(item);
+            this.control({ t: "failed", id: item.id, e: "incomplete" });
             this.control({ t: "failed", id: message.id, e: "unknown file" });
             return;
           }
           if (item.received !== item.size) {
+            await this.abortIncoming(item);
             this.control({ t: "failed", id: item.id, e: "incomplete" });
             return;
           }
-          this.deliver({ id: item.id, kind: "file", name: item.name, blob: new Blob(item.parts, { type: item.type }) });
-          break;
-        }
-        case "saved":
-        case "failed": {
-          const waiter = this.waiting.get(message.id);
-          this.waiting.delete(message.id);
-          if (message.t === "saved") waiter?.resolve();
-          else waiter?.reject(new Error(message.e || "the other side couldn't save it"));
+          if (item.writer) {
+            try {
+              if (item.buffered > 0) {
+                const tail = item.buffered === item.buffer.length ? item.buffer : item.buffer.subarray(0, item.buffered);
+                item.buffered = 0;
+                await item.writer.write(tail);
+              }
+              await item.writer.finish();
+              this.control({ t: "saved", id: item.id });
+            } catch (error) {
+              await this.abortIncoming(item);
+              this.control({ t: "failed", id: item.id, e: String(error?.message || error).slice(0, 200) });
+            }
+          } else {
+            this.deliver({ id: item.id, kind: "file", name: item.name, blob: new Blob(item.parts, { type: item.type }) });
+          }
           break;
         }
         default:
@@ -230,27 +466,62 @@
     // Queued so items go one after another. Resolves once the other side has saved it.
     sendText(content, kind) {
       return this.enqueue(async () => {
+        if (!this.open) throw new Error("disconnected");
         const id = randomId(9);
         const saved = this.reply(id);
+        saved.catch(() => {});
         this.control({ t: "text", id, kind: kind === "url" ? "url" : "text", content });
         this.deadline(id);
         await saved;
       });
     }
 
-    sendFile(blob, name) {
+    sendFile(source, name) {
       return this.enqueue(async () => {
+        if (!this.open) throw new Error("disconnected");
         const id = randomId(9);
+        const fileName = name || source.name || "File";
+        const size = Number(source.size) || 0;
+        const type = source.type || "application/octet-stream";
         const saved = this.reply(id);
-        this.control({ t: "file", id, name: name || blob.name || "File", size: blob.size, type: blob.type || "application/octet-stream" });
-        for (let offset = 0; offset < blob.size; offset += CHUNK) {
-          await this.drain();
-          if (!this.open) throw new Error("disconnected");
-          this.channel.send(await blob.slice(offset, offset + CHUNK).arrayBuffer());
-          this.onProgress?.({ direction: "out", id, name, done: Math.min(offset + CHUNK, blob.size), total: blob.size });
+        saved.catch(() => {});
+        try {
+          this.control({ t: "file", id, name: fileName, size, type });
+          if (typeof source.read === "function") {
+            for (let offset = 0; offset < size; ) {
+              const want = Math.min(STREAM_BATCH, size - offset);
+              const raw = await source.read(offset, want);
+              const window = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+              if (window.byteLength === 0 || window.byteLength > want) {
+                throw new Error("couldn't read the file");
+              }
+              for (let pos = 0; pos < window.byteLength; pos += CHUNK) {
+                await this.drain();
+                if (!this.open) throw new Error("disconnected");
+                const end = Math.min(pos + CHUNK, window.byteLength);
+                this.channel.send(window.buffer.slice(window.byteOffset + pos, window.byteOffset + end));
+                this.onProgress?.({ direction: "out", id, name: fileName, done: offset + end, total: size });
+              }
+              offset += window.byteLength;
+            }
+          } else {
+            for (let offset = 0; offset < size; offset += CHUNK) {
+              await this.drain();
+              if (!this.open) throw new Error("disconnected");
+              this.channel.send(await source.slice(offset, offset + CHUNK).arrayBuffer());
+              this.onProgress?.({ direction: "out", id, name: fileName, done: Math.min(offset + CHUNK, size), total: size });
+            }
+          }
+          this.control({ t: "done", id });
+          this.deadline(id);
+        } catch (error) {
+          const waiter = this.waiting.get(id);
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            this.waiting.delete(id);
+          }
+          throw error;
         }
-        this.control({ t: "done", id });
-        this.deadline(id);
         await saved;
       });
     }
@@ -262,5 +533,8 @@
     }
   }
 
-  global.DroprrRtc = { ICE_SERVERS, RelaySocket, Link, base64url, fromBase64url, randomId, sdpFingerprint, sameSecret };
+  global.DroprrRtc = {
+    ICE_SERVERS, RelaySocket, HostRelaySocket, connectHost, Link,
+    base64url, fromBase64url, randomId, sdpFingerprint, verifySdpFingerprint, sameSecret,
+  };
 })(typeof self !== "undefined" ? self : this);

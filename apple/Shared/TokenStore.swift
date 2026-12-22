@@ -12,15 +12,19 @@ final class TokenStore {
     /// don't mistake it for a missing item and replace or delete what's stored.
     private(set) var hadReadError = false
 
-    init(accessGroup: String?, fallback: UserDefaults) {
+    init(accessGroup: String?, fallback: UserDefaults, usingKeychain: Bool = true) {
         self.accessGroup = accessGroup
         self.fallback = fallback
+        self.usingKeychain = usingKeychain
     }
 
-    /// Plain UserDefaults storage when the Keychain entitlement is missing (unsigned builds). A release build
-    /// is signed with keychain-access-groups, so it doesn't get here; items an older build left in UserDefaults
-    /// are moved into the Keychain the first time they're read.
+    /// Plain UserDefaults storage when the Keychain entitlement is missing (unsigned debug builds). Release builds
+    /// require the Keychain so tokens and private keys never fall back to plaintext UserDefaults.
+    #if DEBUG
     private static let fallbackAllowed = true
+    #else
+    private static let fallbackAllowed = false
+    #endif
 
     private func query(_ key: String) -> [String: Any] {
         var q: [String: Any] = [
@@ -49,8 +53,9 @@ final class TokenStore {
         if status != errSecSuccess && status != errSecItemNotFound { hadReadError = true }
         if status == errSecItemNotFound, let legacy = fallback.string(forKey: "keychain." + key) {
             // Left in UserDefaults by an earlier build without the Keychain entitlement: move it in.
-            set(legacy, for: key)
-            if usingKeychain { fallback.removeObject(forKey: "keychain." + key) }
+            if store(legacy, for: key) {
+                fallback.removeObject(forKey: "keychain." + key)
+            }
             return legacy
         }
         guard status == errSecSuccess, let data = result as? Data else { return nil }
@@ -58,8 +63,19 @@ final class TokenStore {
     }
 
     func set(_ value: String?, for key: String) {
-        guard let value, !value.isEmpty else { return remove(key) }
-        guard usingKeychain else { return fallback.set(value, forKey: "keychain." + key) }
+        _ = store(value, for: key)
+    }
+
+    @discardableResult
+    private func store(_ value: String?, for key: String) -> Bool {
+        guard let value, !value.isEmpty else {
+            remove(key)
+            return true
+        }
+        guard usingKeychain else {
+            fallback.set(value, forKey: "keychain." + key)
+            return false
+        }
         let data = Data(value.utf8)
         var status = SecItemUpdate(query(key) as CFDictionary, [kSecValueData as String: data,
                                                                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly] as CFDictionary)
@@ -72,8 +88,9 @@ final class TokenStore {
         }
         if status == errSecMissingEntitlement && Self.fallbackAllowed {
             usingKeychain = false
-            set(value, for: key)
+            return store(value, for: key)
         }
+        return status == errSecSuccess
     }
 
     func remove(_ key: String) {

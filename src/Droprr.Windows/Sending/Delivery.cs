@@ -31,7 +31,7 @@ sealed class Delivery(Peer peer, IReadOnlyList<string> paths, string text)
             progress?.Report(n);
         });
 
-        var queue = peer.IsPhone && !(peer.Token.Length > 0 && await Sender.IsOnLanAsync(peer, cancel));
+        var queue = peer.IsQueueOnly && !(peer.Token.Length > 0 && await Sender.IsOnLanAsync(peer, cancel));
         if (!queue)
         {
             try
@@ -48,7 +48,7 @@ sealed class Delivery(Peer peer, IReadOnlyList<string> paths, string text)
                     RememberPath(peer, outcome.Path);
                 return new DeliveryResult(outcome, Queued: false);
             }
-            catch (HttpRequestException) when (peer.IsPhone && !cancel.IsCancellationRequested && Interlocked.Read(ref moved) == 0)
+            catch (HttpRequestException) when (peer.IsQueueOnly && !cancel.IsCancellationRequested && Interlocked.Read(ref moved) == 0)
             {
             }
         }
@@ -60,17 +60,18 @@ sealed class Delivery(Peer peer, IReadOnlyList<string> paths, string text)
         return new DeliveryResult(null, Queued: true);
     }
 
-    // Saved per device, so Settings can show which path it last took.
+    // Saved per device, so Settings can show which path it last took, without mutating a shared AppSettings snapshot.
     static void RememberPath(Peer peer, SendPath path)
     {
         if (peer.LastPath == path)
             return;
-        peer.LastPath = path;
-        SettingsStore.Update(s =>
+        var updated = SettingsStore.Update(s =>
         {
             if (s.Peers.FindByName(peer.Name) is { } saved)
                 saved.LastPath = path;
         });
+        if (System.Windows.Application.Current is App app)
+            app.PublishSettings(updated);
     }
 
     // Reports synchronously, unlike Progress<T>, so the byte count is current when a send fails.

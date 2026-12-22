@@ -123,6 +123,7 @@ struct SendView: View {
                               waiting: model.waiting(for: peer),
                               onSelect: { selectedID = peer.id },
                               onDropFiles: { urls in Task { await model.send(.files(urls), to: peer) } },
+                              onSkippedFolders: { model.lastSendResult = MacModel.skippedFoldersMessage },
                               onClearWaiting: { model.clearWaiting(for: peer) },
                               onMissingToken: { fixToken(peer) })
                         // Right-click to remove, the Mac's take on the iPhone's long-press edit mode.
@@ -211,7 +212,11 @@ struct SendView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
-            Task { files += await Self.fileURLs(from: providers).filter { !files.contains($0) } }
+            Task {
+                let (dropped, skippedFolders) = await Self.fileURLs(from: providers)
+                files += dropped.filter { !files.contains($0) }
+                if skippedFolders { model.lastSendResult = MacModel.skippedFoldersMessage }
+            }
             return true
         }
         .motion(Motion.fast, value: dropTargeted)
@@ -307,7 +312,7 @@ struct SendView: View {
     private func sendStaged(to peer: Peer) async {
         var payloads: [SendPayload] = []
         if !trimmed.isEmpty {
-            if let url = URL(string: trimmed), let scheme = url.scheme, ["http", "https"].contains(scheme.lowercased()) {
+            if let url = Links.singleWebURL(trimmed) {
                 payloads.append(.url(url))
             } else {
                 payloads.append(.text(text))
@@ -322,15 +327,18 @@ struct SendView: View {
         }
     }
 
-    static func fileURLs(from providers: [NSItemProvider]) async -> [URL] {
+    static func fileURLs(from providers: [NSItemProvider]) async -> (files: [URL], skippedFolders: Bool) {
         var urls: [URL] = []
         for provider in providers {
-            if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier),
-               let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                urls.append(url)
+            if let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) {
+                if let url = item as? URL {
+                    urls.append(url)
+                } else if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    urls.append(url)
+                }
             }
         }
-        return urls
+        return MacModel.filterOutFolders(urls)
     }
 }
 
@@ -342,6 +350,7 @@ private struct DeviceTab: View {
     var waiting: Int
     var onSelect: () -> Void
     var onDropFiles: ([URL]) -> Void
+    var onSkippedFolders: () -> Void
     var onClearWaiting: () -> Void
     var onMissingToken: () -> Void
     @State private var targeted = false
@@ -358,7 +367,8 @@ private struct DeviceTab: View {
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
             Task {
-                let urls = await SendView.fileURLs(from: providers)
+                let (urls, skippedFolders) = await SendView.fileURLs(from: providers)
+                if skippedFolders { onSkippedFolders() }
                 if !urls.isEmpty { onDropFiles(urls) }
             }
             return true

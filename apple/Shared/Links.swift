@@ -12,6 +12,21 @@ enum Links {
         return scheme == "http" || scheme == "https"
     }
 
+    /// Returns an http or https URL when `text` (ignoring surrounding whitespace) is a single valid web URL with a
+    /// non-empty host — never auto-encoding multi-line or whitespace-separated text into a broken link.
+    static func singleWebURL(_ text: String) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }),
+              !trimmed.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }),
+              let url = URL(string: trimmed, encodingInvalidCharacters: false),
+              isWeb(url),
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
     #if os(macOS)
     /// Opens a web link; anything else is copied as text instead of being opened.
     static func open(_ url: URL) {

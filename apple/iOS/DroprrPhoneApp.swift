@@ -25,6 +25,7 @@ struct DroprrPhoneApp: App {
             // Desktops queue items for a phone, so collect them each time the app comes forward. While the
             // app is open it also listens and advertises on the Wi-Fi, so computers can send directly.
             if phase == .active {
+                model.settings.reloadIfNeeded()
                 model.startLocalNetwork()
                 Task { await model.collectInbox() }
                 Task { await model.connectBrowsers() }
@@ -221,8 +222,8 @@ final class PhoneModel {
     var seenItems: [HistoryEntry] { history.filter { !$0.isNew } }
 
     private func record(_ item: ReceivedItem, from source: String?) {
-        // Auto-copy skips big files, which would be read whole on the main thread.
-        if settings.autoCopy {
+        // Auto-copy skips big files (which would be read whole on the main thread) and items from browsers.
+        if settings.autoCopy && !item.fromBrowser {
             if case .file(let url) = item.kind, ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 20 << 20 {
             } else {
                 Clipboard.copy(item)
@@ -605,9 +606,11 @@ final class PhoneModel {
             let destination = Self.uniqueDestination(for: temp.lastPathComponent)
             guard (try? FileManager.default.moveItem(at: temp, to: destination)) != nil else { return }
             try? FileManager.default.removeItem(at: temp.deletingLastPathComponent())
-            record(ReceivedItem(kind: .file(destination)), from: source)
+            record(ReceivedItem(kind: .file(destination), fromBrowser: true), from: source)
         } else {
-            record(item, from: source)
+            var tagged = item
+            tagged.fromBrowser = true
+            record(tagged, from: source)
         }
     }
 
@@ -619,7 +622,7 @@ final class PhoneModel {
     }
 
     private func collectInboxNow() async {
-        let desktops = settings.peers.filter { !$0.isPhone && !$0.isBrowser }
+        let desktops = settings.peers.filter { !$0.usesOutbox }
         guard !collecting, !desktops.isEmpty else { return }
         collecting = true
         defer { collecting = false }
@@ -730,6 +733,13 @@ final class PhoneModel {
             } catch {
                 if Task.isCancelled {
                     lastSendResult = "Canceled sending to \(peer.name)."
+                } else if peer.isPhone, ({
+                    if error is URLError { return true }
+                    if case DroprrError.unreachable = error { return true }
+                    return false
+                }()) {
+                    lastSendResult = "Open Droprr on \(peer.name) on this Wi-Fi to send to it."
+                    UINotificationFeedbackGenerator().notificationOccurred(.error)
                 } else {
                     lastSendResult = "Couldn't send to \(peer.name): \(error.localizedDescription)"
                     UINotificationFeedbackGenerator().notificationOccurred(.error)
@@ -751,10 +761,15 @@ final class PhoneModel {
     /// Whatever is on the clipboard right now, or nil if it's empty.
     func clipboardPayload() -> SendPayload? {
         let pb = UIPasteboard.general
-        if let url = pb.url, !url.isFileURL { return .url(url) }
-        if let text = pb.string { return .text(text) }
+        if let url = pb.url, Links.isWeb(url) { return .url(url) }
+        if let text = pb.string, !text.isEmpty {
+            if let url = Links.singleWebURL(text) { return .url(url) }
+            return .text(text)
+        }
         if let image = pb.image, let png = image.pngData() {
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent("Clipboard.png")
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("droprr-clip-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("Clipboard.png")
             try? png.write(to: file)
             return .files([file])
         }
