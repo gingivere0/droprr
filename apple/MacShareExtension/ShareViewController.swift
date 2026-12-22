@@ -30,6 +30,7 @@ final class MacShareModel {
 
     init(context: NSExtensionContext?) {
         self.context = context
+        settings.reloadIfNeeded()
     }
 
     var summary: String {
@@ -39,6 +40,7 @@ final class MacShareModel {
     }
 
     func load() async {
+        settings.reload()
         payloads = await SharedItems.payloads(from: context?.inputItems as? [NSExtensionItem] ?? [])
         loading = false
     }
@@ -47,14 +49,39 @@ final class MacShareModel {
         settings.lastPeerID = peer.id
         sending = true
         defer { sending = false }
-        status = peer.isPhone ? "Queueing for \(peer.name)…" : "Sending to \(peer.name)…"
         do {
-            var client: DroprrClient
-            if peer.isPhone {
-                // Phones collect from the Mac app's outbox, so hand the items to it on this Mac.
+            // An iPhone paired over Wi-Fi can receive directly when Droprr is open on it right now; otherwise
+            // fall back to the Mac app's outbox so the item waits for it.
+            if peer.isPhone, !peer.lanURLs.isEmpty, !(peer.token ?? "").isEmpty {
+                status = "Sending to \(peer.name)…"
+                if let direct = try? await DroprrClient.connect(peer).client {
+                    var sentCount = 0
+                    do {
+                        for payload in payloads {
+                            try await payload.send(with: direct) { [weak self] in self?.progress = $0 }
+                            sentCount += 1
+                        }
+                        progress = nil
+                        sentTo = peer.id
+                        status = "Sent to \(peer.name) (\(direct.path.label))"
+                        try? await Task.sleep(for: .milliseconds(700))
+                        context?.completeRequest(returningItems: nil)
+                        return
+                    } catch {
+                        if sentCount > 0 { throw error }
+                        progress = nil
+                    }
+                }
+            }
+
+            let client: DroprrClient
+            if peer.usesOutbox {
+                // Phones and browsers collect from the Mac app's outbox on this Mac.
+                status = "Queueing for \(peer.name)…"
                 client = DroprrClient(peer: Peer(name: "This Mac", host: "127.0.0.1", port: settings.port, token: settings.token),
                                       sendPath: "/outbox/\(peer.id.uuidString)")
             } else {
+                status = "Sending to \(peer.name)…"
                 client = try await DroprrClient.connect(peer).client   // Wi-Fi first, then Tailscale
             }
             for payload in payloads {
@@ -62,12 +89,23 @@ final class MacShareModel {
             }
             progress = nil
             sentTo = peer.id
-            status = peer.isPhone ? "Waiting for \(peer.name). It arrives when Droprr opens there." : "Sent to \(peer.name) (\(client.path.label))"
-            try? await Task.sleep(for: .milliseconds(peer.isPhone ? 1400 : 700))
+            if peer.isBrowser {
+                status = "Waiting for \(peer.name). It arrives while its Droprr page is open."
+            } else if peer.isPhone {
+                status = "Waiting for \(peer.name). It arrives when Droprr opens there."
+            } else {
+                status = "Sent to \(peer.name) (\(client.path.label))"
+            }
+            try? await Task.sleep(for: .milliseconds(peer.usesOutbox ? 1400 : 700))
             context?.completeRequest(returningItems: nil)
         } catch {
             progress = nil
-            status = peer.isPhone && (error as? URLError) != nil
+            let localUnreachable: Bool = {
+                if error is URLError { return true }
+                if case DroprrError.unreachable = error { return true }
+                return false
+            }()
+            status = peer.usesOutbox && localUnreachable
                 ? "Open the Droprr app on this Mac first, then try again."
                 : "Couldn't send: \(error.localizedDescription)"
         }

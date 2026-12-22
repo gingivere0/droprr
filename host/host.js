@@ -6,15 +6,16 @@
 //   GET  /api/config                    { relay, key, name, secret }: secret is the current code's, or null
 //   POST /api/ready  { fp }             this page's DTLS fingerprint, for the code
 //   POST /api/hello  { id, name, secret?, token? }  ->  { ok, peer, token } or { ok: false, error }
-//   POST /api/p/<peer>/send             an item from that browser (the body as in POST /send)
-//   GET  /api/p/<peer>/inbox            items waiting for it; GET or DELETE /api/p/<peer>/inbox/<id>
+//   POST /api/p/<peer>/send             a text or link item from that browser (the body as in POST /send)
+//   POST /api/p/<peer>/upload           streams a file from that browser (+ /<id>, /<id>/finish, DELETE /<id>)
+//   GET  /api/p/<peer>/inbox            items waiting for it; GET (?offset&length) or DELETE /api/p/<peer>/inbox/<id>
 //   POST /api/status { browsers }       the peers connected right now
-//   POST /api/invite                    { link }: the website code, opening the join secret if none is open
+//   POST /api/invite                    { ok, link, error }: the website code when a code is open
 //
 // The app posts { t: "config" } when the code changes, and { t: "outbox" } when it queued something.
 "use strict";
 
-const { RelaySocket, Link, ICE_SERVERS } = self.DroprrRtc;
+const { connectHost, Link, ICE_SERVERS } = self.DroprrRtc;
 const POLL_MS = 2000;
 const CERT_DB = "droprr-host";
 const RENEW_BEFORE_MS = 30 * 24 * 3600 * 1000;
@@ -31,7 +32,10 @@ function log(text) {
 
 async function api(path, options = {}) {
   const response = await fetch(path, { cache: "no-store", ...options });
-  if (!response.ok) throw new Error(`${path}: ${response.status}`);
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error || `${path}: ${response.status}`);
+  }
   return response;
 }
 
@@ -82,7 +86,7 @@ function reportStatus() {
 
 function connectRelay() {
   relay?.close();
-  relay = new RelaySocket(`${config.relay}/host/${config.key}`, {
+  relay = connectHost(config.relay, config.key, {
     keepalive: true,
     onOpen: () => log("relay connected"),
     onClose: (code) => log(`relay closed (${code})`),
@@ -145,14 +149,22 @@ async function addCandidate(pc, candidate) {
 
 function accept(cid, guest, channel) {
   guest.link = new Link(channel, {
+    pc: guest.pc,
     onControl: async (message) => {
       // A connected browser's Show QR code: a code another phone can join this computer with.
       if (message.t === "invite" && guest.peer) {
         try {
-          const { link } = await (await postJson("/api/invite", {})).json();
-          guest.link.control({ t: "invite", link });
+          const res = await fetch("/api/invite", {
+            method: "POST",
+            cache: "no-store",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          const ans = await res.json().catch(() => ({}));
+          if (ans?.ok && ans.link) guest.link.control({ t: "invite", link: ans.link });
+          else guest.link.control({ t: "invite", e: ans?.error || "open Add a device on the computer first" });
         } catch {
-          guest.link.control({ t: "invite", e: "the computer couldn't make one" });
+          guest.link.control({ t: "invite", e: "open Add a device on the computer first" });
         }
         return;
       }
@@ -184,6 +196,7 @@ function accept(cid, guest, channel) {
       pump(guest);
     },
     onItem: (item) => save(guest, item),
+    onFileStream: (file) => openUpload(guest, file),
     onClose: () => {
       guest.pc.close();
       if (guests.get(cid) === guest) guests.delete(cid);
@@ -194,19 +207,41 @@ function accept(cid, guest, channel) {
   });
 }
 
-// An item from a browser goes to the app as if it had arrived at POST /send.
+// Streams an incoming file to the app in 512 KB chunks so multi-GB files never sit in browser memory.
+async function openUpload(guest, { name, size, type }) {
+  if (!guest.peer) throw new Error("not connected");
+  const base = `/api/p/${encodeURIComponent(guest.peer)}/upload`;
+  const ans = await (await api(base, {
+    method: "POST",
+    headers: {
+      "Content-Type": type || "application/octet-stream",
+      "X-Droprr-Filename": encodeURIComponent(name),
+      "X-Droprr-Size": String(size),
+    },
+  })).json();
+  if (!ans?.ok || !ans.upload) throw new Error(ans?.error || "couldn't start upload");
+  const part = `${base}/${encodeURIComponent(ans.upload)}`;
+  return {
+    async write(bytes) {
+      const res = await api(part, { method: "POST", body: bytes });
+      const body = await res.json().catch(() => null);
+      if (body?.ok === false) throw new Error(body.error || "couldn't write file");
+    },
+    async finish() {
+      const done = await (await api(`${part}/finish`, { method: "POST" })).json();
+      if (done?.ok === false) throw new Error(done.error || "couldn't save file");
+    },
+    async abort() {
+      await fetch(part, { method: "DELETE", cache: "no-store" }).catch(() => {});
+    },
+  };
+}
+
+// A text or link item from a browser goes to the app as if it had arrived at POST /send.
 async function save(guest, item) {
   if (!guest.peer) throw new Error("not connected");
   const path = `/api/p/${encodeURIComponent(guest.peer)}/send`;
-  if (item.kind === "file") {
-    await api(path, {
-      method: "POST",
-      headers: { "Content-Type": item.blob.type || "application/octet-stream", "X-Droprr-Filename": encodeURIComponent(item.name) },
-      body: item.blob,
-    });
-  } else {
-    await postJson(path, { type: item.kind, content: item.content });
-  }
+  await postJson(path, { type: item.kind, content: item.content });
 }
 
 // Sends whatever the app queued for this browser, oldest first, and removes each item once the browser saved it.
@@ -218,8 +253,17 @@ async function pump(guest) {
       for (const item of items || []) {
         if (!guest.link?.open) break;
         if (item.type === "file") {
-          const blob = await (await api(`${base}/${encodeURIComponent(item.id)}`)).blob();
-          await guest.link.sendFile(blob, item.name);
+          const source = item.size > 0
+            ? {
+                size: item.size,
+                type: "application/octet-stream",
+                read: async (offset, length) =>
+                  await (await api(`${base}/${encodeURIComponent(item.id)}?offset=${offset}&length=${length}`)).arrayBuffer(),
+              }
+            : item.size === 0
+              ? new Blob([])
+              : await (await api(`${base}/${encodeURIComponent(item.id)}`)).blob();
+          await guest.link.sendFile(source, item.name);
         } else {
           await guest.link.sendText(item.content, item.type);
         }

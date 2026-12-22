@@ -51,7 +51,7 @@ sealed partial class ReceiverServer
         }
     }
 
-    const long MinimumFreeBytes = 1L << 30;
+    internal const long MinimumFreeBytes = 1L << 30;
 
     // Text and links are held in memory, copied to the clipboard, and listed in Recent, so they're capped.
     const int MaxTextBytes = 16 * 1024 * 1024;
@@ -70,7 +70,7 @@ sealed partial class ReceiverServer
         return Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
     }
 
-    static long? FreeSpace(string folder)
+    internal static long? FreeSpace(string folder)
     {
         try
         {
@@ -83,7 +83,7 @@ sealed partial class ReceiverServer
     }
 
     // Mark of the Web: tells Windows (SmartScreen, Office, and others) the file came from another machine.
-    static void MarkFromInternet(string path)
+    internal static void MarkFromInternet(string path)
     {
         try
         {
@@ -153,8 +153,9 @@ sealed partial class ReceiverServer
         if (items.Count == 0)
             return Error("nothing to receive", StatusCodes.Status400BadRequest);
 
+        var fromBrowser = IsFromBrowser(context);
         foreach (var item in items)
-            ItemReceived?.Invoke(item);
+            ItemReceived?.Invoke(fromBrowser ? item with { FromBrowser = true } : item);
         return Results.Json(new { ok = true, received = items.Count });
     }
 
@@ -203,7 +204,7 @@ sealed partial class ReceiverServer
 
     static async Task<ReceivedItem> SaveFileAsync(string folder, string? name, Stream body, CancellationToken cancel)
     {
-        var (stream, path) = FileNames.CreateUnique(folder, name);
+        var (stream, path) = FileNames.CreateUnique(folder, name, neutralizeShellShortcuts: true);
         try
         {
             await using (stream)
@@ -218,7 +219,7 @@ sealed partial class ReceiverServer
         return new ReceivedItem(ItemKind.File, Path.GetFileName(path), path, null);
     }
 
-    static readonly Dictionary<string, string> ExtensionsByMediaType = new(StringComparer.OrdinalIgnoreCase)
+    internal static readonly Dictionary<string, string> ExtensionsByMediaType = new(StringComparer.OrdinalIgnoreCase)
     {
         // Keep in sync with the table in docs/PROTOCOL.md.
         ["image/jpeg"] = ".jpg", ["image/png"] = ".png", ["image/heic"] = ".heic", ["image/heif"] = ".heif",
@@ -259,13 +260,7 @@ sealed partial class ReceiverServer
     static bool IsMediaType(HttpRequest request, string mediaType) =>
         MediaType(request).Equals(mediaType, StringComparison.OrdinalIgnoreCase);
 
-    static bool IsSingleWebUrl(string value)
-    {
-        value = value.Trim();
-        return !value.Any(char.IsWhiteSpace)
-               && Uri.TryCreate(value, UriKind.Absolute, out var uri)
-               && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
-    }
+    static bool IsSingleWebUrl(string value) => Sender.IsSingleWebUrl(value);
 
     static ReceivedItem SaveText(string folder, string? type, string? content)
     {

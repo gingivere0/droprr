@@ -4,7 +4,7 @@
 // connection, so the relay can't pose as the computer. Everything from the network is shown as text, never HTML.
 "use strict";
 
-const { RelaySocket, Link, randomId, sdpFingerprint, ICE_SERVERS } = self.DroprrRtc;
+const { RelaySocket, connectHost, Link, randomId, sdpFingerprint, ICE_SERVERS } = self.DroprrRtc;
 
 // A local relay for development, only when the page itself is served from this machine.
 const RELAY = (["localhost", "127.0.0.1"].includes(location.hostname) && new URLSearchParams(location.search).get("relay"))
@@ -154,6 +154,7 @@ function connect(target) {
     clearTimeout(timeout);
     current.relay.close();
     link = new Link(channel, {
+      pc,
       onControl: (message) => {
         if (message.t === "welcome") {
           current.done = true;
@@ -358,7 +359,7 @@ async function startHosting() {
     room: base64url(await crypto.subtle.digest("SHA-256", fromBase64url(key))),
     fp: base64url(Uint8Array.from(sha.value.split(":"), (x) => parseInt(x, 16))),
   };
-  h.relay = new RelaySocket(`${RELAY}/host/${key}`, {
+  h.relay = connectHost(RELAY, key, {
     keepalive: true,
     onMessage: (data) => {
       if (data.t === "from" && typeof data.cid === "string" && data.m) hostSignal(h, data.cid, data.m);
@@ -411,6 +412,7 @@ async function hostSignal(h, cid, m) {
 function acceptGuest(h, cid, guest, channel) {
   const current = { name: "", pc: guest.pc, done: false, hosted: true };
   guest.link = new Link(channel, {
+    pc: guest.pc,
     onControl: (message) => {
       if (message.t !== "hello" || guest.hello) return;
       guest.hello = true;

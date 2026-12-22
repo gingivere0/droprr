@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import UniformTypeIdentifiers
 
@@ -55,6 +56,8 @@ struct DroprrClient {
     /// The address requests go to; Tailscale unless `connect` found the peer on the LAN.
     private(set) var path = Path.tailscale
     private var lanBase: URL?
+    private var resolvedTailnetBase: URL?
+    private var originalHostHeader: String?
 
     init(peer: Peer, sendPath: String = "/send") {
         self.peer = peer
@@ -115,15 +118,21 @@ struct DroprrClient {
         return (client, mismatch)
     }
 
-    /// The plain HTTP path, checked before any token goes out: the host must resolve to Tailscale
-    /// (100.64.0.0/10, fd7a:115c:a1e0::/48) or loopback, and answer /ping with a 2xx within about 3 s.
+    /// The plain HTTP path, checked before any token goes out: the host is resolved once to Tailscale
+    /// (100.64.0.0/10, fd7a:115c:a1e0::/48) or loopback, pinned to that literal IP with the original Host header
+    /// so DNS rebinding cannot redirect subsequent requests, and must answer /ping with a 2xx within about 3 s.
     /// "Tokens and file contents never travel over plain HTTP outside Tailscale."
-    private func checkReachable(token: String) async throws {
-        guard let base = peer.baseURL, let host = base.host, let url = URL(string: base.absoluteString + "/ping") else {
+    private mutating func checkReachable(token: String) async throws {
+        let rawHost = peer.host.trimmingCharacters(in: .whitespaces)
+        guard !rawHost.isEmpty,
+              let literal = await Self.resolveTailnetHost(rawHost),
+              let resolvedBase = URL(string: "http://\(literal):\(peer.port)"),
+              let url = URL(string: resolvedBase.absoluteString + "/ping") else {
             throw DroprrError.unreachable(peer.name)
         }
-        guard await Self.resolvesInsideTailnet(host) else { throw DroprrError.unreachable(peer.name) }
+        let hostHeader = Self.hostHeaderValue(host: rawHost, port: peer.port)
         var request = URLRequest(url: url, timeoutInterval: 3)
+        request.setValue(hostHeader, forHTTPHeaderField: "Host")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let response: URLResponse
         do {
@@ -136,43 +145,100 @@ struct DroprrClient {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw DroprrError.unreachable(peer.name)
         }
+        self.path = .tailscale
+        self.resolvedTailnetBase = resolvedBase
+        self.originalHostHeader = hostHeader
+    }
+
+    static func hostHeaderValue(host: String, port: Int) -> String {
+        let clean = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]").union(.whitespacesAndNewlines))
+        let bracketed = clean.contains(":") ? "[\(clean)]" : clean
+        return "\(bracketed):\(port)"
+    }
+
+    static func isTailnetOrLoopbackIPv4(_ b: [UInt8]) -> Bool {
+        guard b.count == 4 else { return false }
+        return b[0] == 127 || (b[0] == 100 && (b[1] & 0xc0) == 64)
+    }
+
+    static func isTailnetOrLoopbackIPv6(_ b: [UInt8]) -> Bool {
+        guard b.count == 16 else { return false }
+        let loopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+        let tailscale = b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0
+        let mappedV4 = b[0..<10].allSatisfy { $0 == 0 } && b[10] == 0xff && b[11] == 0xff
+            && isTailnetOrLoopbackIPv4(Array(b[12..<16]))
+        return loopback || tailscale || mappedV4
+    }
+
+    static func resolveTailnetHostSync(_ host: String) -> String? {
+        let raw = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]").union(.whitespacesAndNewlines))
+        guard !raw.isEmpty else { return nil }
+
+        var v4 = in_addr()
+        if inet_pton(AF_INET, raw, &v4) == 1 {
+            let b = withUnsafeBytes(of: v4.s_addr) { Array($0) }
+            return isTailnetOrLoopbackIPv4(b) ? "\(b[0]).\(b[1]).\(b[2]).\(b[3])" : nil
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, raw, &v6) == 1 {
+            let b = withUnsafeBytes(of: v6) { Array($0) }
+            guard isTailnetOrLoopbackIPv6(b) else { return nil }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &v6, &buf, socklen_t(buf.count)) != nil else { return nil }
+            return "[\(String(cString: buf))]"
+        }
+
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var list: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(raw, nil, &hints, &list) == 0, let first = list else { return nil }
+        defer { freeaddrinfo(list) }
+        var firstLiteral: String?
+        for entry in sequence(first: first, next: { $0.pointee.ai_next }) {
+            guard let addr = entry.pointee.ai_addr else { continue }
+            switch Int32(addr.pointee.sa_family) {
+            case AF_INET:
+                let sinAddr = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                let b = withUnsafeBytes(of: sinAddr) { Array($0) }
+                guard isTailnetOrLoopbackIPv4(b) else { return nil }
+                if firstLiteral == nil {
+                    firstLiteral = "\(b[0]).\(b[1]).\(b[2]).\(b[3])"
+                }
+            case AF_INET6:
+                var sin6Addr = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
+                let b = withUnsafeBytes(of: sin6Addr) { Array($0) }
+                guard isTailnetOrLoopbackIPv6(b) else { return nil }
+                if firstLiteral == nil {
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &sin6Addr, &buf, socklen_t(buf.count)) != nil {
+                        firstLiteral = "[\(String(cString: buf))]"
+                    }
+                }
+            default:
+                return nil
+            }
+        }
+        return firstLiteral
+    }
+
+    /// Resolves `host` once, verifies every returned address is loopback (127.0.0.0/8, ::1) or Tailscale
+    /// (100.64.0.0/10, fd7a:115c:a1e0::/48), and returns the first resolved literal IP string (bracketing IPv6).
+    static func resolveTailnetHost(_ host: String) async -> String? {
+        await Task.detached { resolveTailnetHostSync(host) }.value
     }
 
     /// True when every address `host` resolves to is Tailscale or loopback (and there is at least one).
     static func resolvesInsideTailnet(_ host: String) async -> Bool {
-        await Task.detached {
-            var hints = addrinfo()
-            hints.ai_socktype = SOCK_STREAM
-            var list: UnsafeMutablePointer<addrinfo>?
-            guard getaddrinfo(host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")), nil, &hints, &list) == 0,
-                  let first = list else { return false }
-            defer { freeaddrinfo(list) }
-            var any = false
-            for entry in sequence(first: first, next: { $0.pointee.ai_next }) {
-                guard let addr = entry.pointee.ai_addr else { continue }
-                any = true
-                switch Int32(addr.pointee.sa_family) {
-                case AF_INET:
-                    let b = withUnsafeBytes(of: addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }) { Array($0) }
-                    guard b[0] == 127 || (b[0] == 100 && (b[1] & 0xc0) == 64) else { return false }
-                case AF_INET6:
-                    let b = withUnsafeBytes(of: addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }) { Array($0) }
-                    let loopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
-                    let tailscale = b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0
-                    guard loopback || tailscale else { return false }
-                default:
-                    return false
-                }
-            }
-            return any
-        }.value
+        await resolveTailnetHost(host) != nil
     }
+
+    private static let noRedirectDelegate = NoRedirectDelegate()
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60 * 60
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
     }()
 
     /// One pinned HTTPS session per peer certificate.
@@ -211,13 +277,14 @@ struct DroprrClient {
     func send(files: [URL], progress: ((Double) -> Void)? = nil) async throws {
         guard !files.isEmpty else { return }
         let boundary = "droprr-\(UUID().uuidString)"
-        let body = try Self.writeMultipart(files: files, boundary: boundary)
-        defer { try? FileManager.default.removeItem(at: body) }
+        let multipart = try MultipartBody(files: files, boundary: boundary)
 
         var request = try makeRequest(path: sendPath, method: "POST")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        let delegate = progress.map(UploadProgress.init)
-        let (data, response) = try await session.upload(for: request, fromFile: body, delegate: delegate)
+        request.setValue(String(multipart.totalLength), forHTTPHeaderField: "Content-Length")
+        request.httpBodyStream = multipart.makeInputStream()
+        let delegate = MultipartUploadDelegate(body: multipart, report: progress)
+        let (data, response) = try await session.data(for: request, delegate: delegate)
         try check(response, data)
     }
 
@@ -249,16 +316,25 @@ struct DroprrClient {
     /// over the LAN pinned to the code's fingerprint first, then Tailscale. A device that answers decides: its
     /// error (wrong secret, already paired) isn't retried on another path.
     static func join(_ peer: Peer, secret: String, name: String, platform: String, token: String?) async throws -> PairResult {
-        var bases: [(URL, URLSession)] = []
+        var bases: [(base: URL, hostHeader: String?, session: URLSession)] = []
+        var pinnedSession: URLSession?
+        defer { pinnedSession?.finishTasksAndInvalidate() }
         if let fp = peer.fingerprint {
             let pinned = URLSession(configuration: .ephemeral, delegate: PinnedTrust(fingerprint: fp), delegateQueue: nil)
-            bases += peer.lanURLs.map { ($0, pinned) }
+            pinnedSession = pinned
+            bases += peer.lanURLs.map { ($0, nil, pinned) }
         }
-        if let base = peer.baseURL, let host = base.host, await resolvesInsideTailnet(host) { bases.append((base, session)) }
-        for (base, session) in bases {
+        let rawHost = peer.host.trimmingCharacters(in: .whitespaces)
+        if !rawHost.isEmpty,
+           let literal = await resolveTailnetHost(rawHost),
+           let resolvedBase = URL(string: "http://\(literal):\(peer.port)") {
+            bases.append((resolvedBase, hostHeaderValue(host: rawHost, port: peer.port), session))
+        }
+        for (base, hostHeader, session) in bases {
             guard let url = URL(string: base.absoluteString + "/pair") else { continue }
             var request = URLRequest(url: url, timeoutInterval: base.scheme == "https" ? 3 : 6)
             request.httpMethod = "POST"
+            if let hostHeader { request.setValue(hostHeader, forHTTPHeaderField: "Host") }
             request.setValue(secret, forHTTPHeaderField: "X-Droprr-Join")
             try pairBody(&request, name: name, platform: platform, host: nil, port: nil, token: token)
             guard let (data, response) = try? await session.data(for: request) else { continue }
@@ -312,9 +388,12 @@ struct DroprrClient {
     }
 
     /// Downloads a file item to a temporary location; the caller moves it into place.
-    func download(_ item: InboxItem) async throws -> URL {
+    /// `progress` gets (bytes so far, total when known) on the main queue while the download runs.
+    func download(_ item: InboxItem, progress: ((Int, Int?) -> Void)? = nil) async throws -> URL {
         let request = try makeRequest(path: "/inbox/\(item.id)", method: "GET")
-        let (temp, response) = try await session.download(for: request)
+        let delegate = progress.map(DownloadProgress.init)
+        defer { delegate?.stop() }
+        let (temp, response) = try await session.download(for: request, delegate: delegate)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw DroprrError.server(http.statusCode, (try? String(contentsOf: temp, encoding: .utf8)) ?? "")
         }
@@ -337,11 +416,30 @@ struct DroprrClient {
         try check(response, data)
     }
 
-    private func makeRequest(path: String, method: String) throws -> URLRequest {
+    func makeRequest(path: String, method: String) throws -> URLRequest {
         guard let token = peer.token, !token.isEmpty else { throw DroprrError.notPaired }
-        guard let base = lanBase ?? peer.baseURL, let url = URL(string: base.absoluteString + path) else { throw DroprrError.badPeer }
+        let base: URL
+        var hostHeader: String?
+        if self.path == .lan {
+            guard let lanBase else { throw DroprrError.badPeer }
+            base = lanBase
+        } else if let resolved = resolvedTailnetBase {
+            base = resolved
+            hostHeader = originalHostHeader
+        } else {
+            let rawHost = peer.host.trimmingCharacters(in: .whitespaces)
+            guard !rawHost.isEmpty else { throw DroprrError.badPeer }
+            guard let literal = Self.resolveTailnetHostSync(rawHost),
+                  let resolved = URL(string: "http://\(literal):\(peer.port)") else {
+                throw DroprrError.unreachable(peer.name)
+            }
+            base = resolved
+            hostHeader = Self.hostHeaderValue(host: rawHost, port: peer.port)
+        }
+        guard let url = URL(string: base.absoluteString + path) else { throw DroprrError.badPeer }
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let hostHeader { request.setValue(hostHeader, forHTTPHeaderField: "Host") }
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         return request
     }
@@ -354,43 +452,209 @@ struct DroprrClient {
             throw DroprrError.server(http.statusCode, message)
         }
     }
+}
 
-    /// Streams the files into a temporary multipart body so large files never sit in memory.
-    private static func writeMultipart(files: [URL], boundary: String) throws -> URL {
-        let out = FileManager.default.temporaryDirectory.appendingPathComponent("droprr-upload-\(UUID().uuidString)")
-        FileManager.default.createFile(atPath: out.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: out)
-        defer { try? handle.close() }
+/// Streams a multipart/form-data upload body directly from each source FileHandle into a native bound CFReadStream
+/// pair (`Stream.getBoundStreams`) without writing temporary copies or relying on Swift `InputStream` subclassing.
+struct MultipartBody {
+    enum Segment {
+        case data(Data)
+        case file(url: URL, expectedSize: Int64)
+    }
 
+    let totalLength: Int64
+    private let segments: [Segment]
+    private let chunkSize: Int
+
+    init(files: [URL], boundary: String, chunkSize: Int = 256 * 1024) throws {
+        var built: [Segment] = []
+        var total: Int64 = 0
         for file in files {
+            let scoped = file.startAccessingSecurityScopedResource()
+            defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDir), !isDir.boolValue else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+            let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+
             let name = file.lastPathComponent.replacingOccurrences(of: "\"", with: "'")
             let mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
             // An ASCII fallback in filename (no quotes or backslashes) plus the exact name in filename* (RFC 5987).
             let ascii = String(String.UnicodeScalarView(name.unicodeScalars.filter { $0.isASCII && $0 != "\"" && $0 != "\\" && $0.value >= 0x20 }))
             let encoded = name.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? ascii
-            let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(ascii.isEmpty ? "file" : ascii)\"; filename*=UTF-8''\(encoded)\r\nContent-Type: \(mime)\r\n\r\n"
-            try handle.write(contentsOf: Data(header.utf8))
+            let header = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(ascii.isEmpty ? "file" : ascii)\"; filename*=UTF-8''\(encoded)\r\nContent-Type: \(mime)\r\n\r\n".utf8)
+            built.append(.data(header))
+            total += Int64(header.count)
 
-            let input = try FileHandle(forReadingFrom: file)
-            defer { try? input.close() }
-            while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
-                try handle.write(contentsOf: chunk)
+            if fileSize > 0 {
+                built.append(.file(url: file, expectedSize: fileSize))
+                total += fileSize
             }
-            try handle.write(contentsOf: Data("\r\n".utf8))
+            let crlf = Data("\r\n".utf8)
+            built.append(.data(crlf))
+            total += Int64(crlf.count)
         }
-        try handle.write(contentsOf: Data("--\(boundary)--\r\n".utf8))
-        return out
+        let footer = Data("--\(boundary)--\r\n".utf8)
+        built.append(.data(footer))
+        total += Int64(footer.count)
+
+        self.segments = built
+        self.totalLength = total
+        self.chunkSize = max(4096, min(chunkSize, 1 << 20))
+    }
+
+    func makeInputStream() -> InputStream {
+        var readStream: InputStream?
+        var writeStream: OutputStream?
+        Stream.getBoundStreams(withBufferSize: max(64 * 1024, chunkSize),
+                               inputStream: &readStream,
+                               outputStream: &writeStream)
+        guard let input = readStream, let output = writeStream else {
+            return InputStream(data: Data())
+        }
+        let segments = self.segments
+        let chunkSize = self.chunkSize
+        DispatchQueue.global(qos: .userInitiated).async {
+            Self.pump(segments: segments, chunkSize: chunkSize, to: output)
+        }
+        return input
+    }
+
+    private static func pump(segments: [Segment], chunkSize: Int, to output: OutputStream) {
+        output.open()
+        defer { output.close() }
+
+        for segment in segments {
+            switch segment {
+            case .data(let data):
+                guard writeAll(data, to: output) else { return }
+            case .file(let url, let expectedSize):
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+                defer { try? handle.close() }
+                var remaining = expectedSize
+                while remaining > 0 {
+                    let want = Int(min(Int64(chunkSize), remaining))
+                    let ok: Bool = autoreleasepool {
+                        guard let chunk = try? handle.read(upToCount: want), !chunk.isEmpty else {
+                            return false
+                        }
+                        remaining -= Int64(chunk.count)
+                        return writeAll(chunk, to: output)
+                    }
+                    if !ok { return }
+                }
+            }
+        }
+    }
+
+    private static func writeAll(_ data: Data, to output: OutputStream) -> Bool {
+        if data.isEmpty { return true }
+        return data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return true }
+            var offset = 0
+            var zeroSpins = 0
+            while offset < data.count {
+                let status = output.streamStatus
+                if status == .closed || status == .error || status == .atEnd {
+                    return false
+                }
+                let written = output.write(base.advanced(by: offset), maxLength: data.count - offset)
+                if written > 0 {
+                    offset += written
+                    zeroSpins = 0
+                } else if written == 0 {
+                    let after = output.streamStatus
+                    if after == .closed || after == .error || after == .atEnd {
+                        return false
+                    }
+                    zeroSpins += 1
+                    if zeroSpins > 30_000 { return false }
+                    Thread.sleep(forTimeInterval: 0.002)
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
     }
 }
 
-private final class UploadProgress: NSObject, URLSessionTaskDelegate {
-    let report: (Double) -> Void
-    init(_ report: @escaping (Double) -> Void) { self.report = report }
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private final class MultipartUploadDelegate: NSObject, URLSessionTaskDelegate {
+    let body: MultipartBody
+    let report: ((Double) -> Void)?
+
+    init(body: MultipartBody, report: ((Double) -> Void)?) {
+        self.body = body
+        self.report = report
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    needNewBodyStream completionHandler: @escaping (InputStream?) -> Void) {
+        completionHandler(body.makeInputStream())
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        guard totalBytesExpectedToSend > 0 else { return }
-        let fraction = Double(totalBytesSent) / Double(totalBytesExpectedToSend)
-        DispatchQueue.main.async { self.report(fraction) }
+        guard let report else { return }
+        let expected = totalBytesExpectedToSend > 0 ? totalBytesExpectedToSend : body.totalLength
+        guard expected > 0 else { return }
+        let fraction = min(1, Double(totalBytesSent) / Double(expected))
+        DispatchQueue.main.async { report(fraction) }
+    }
+}
+
+/// Reports a download's bytes while it runs. The async download API doesn't call the per-task
+/// didWriteData callback, so this reads the task's counters a few times a second instead.
+private final class DownloadProgress: NSObject, URLSessionTaskDelegate {
+    let report: (Int, Int?) -> Void
+    private var timer: DispatchSourceTimer?
+    init(_ report: @escaping (Int, Int?) -> Void) { self.report = report }
+
+    /// Downloads never follow redirects, on pinned LAN sessions too. No auth-challenge method here,
+    /// so certificate pinning stays with the session's delegate.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(200))
+        timer.setEventHandler { [weak self, weak task] in
+            guard let self, let task else { return }
+            let expected = task.countOfBytesExpectedToReceive
+            self.report(Int(task.countOfBytesReceived), expected > 0 ? Int(expected) : nil)
+        }
+        DispatchQueue.main.async {
+            self.timer?.cancel()
+            self.timer = timer
+            timer.resume()
+        }
+    }
+
+    func stop() {
+        DispatchQueue.main.async { self.timer?.cancel(); self.timer = nil }
     }
 }

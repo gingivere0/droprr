@@ -80,6 +80,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { AppDelegate.hideTitleBar(window) }
             }
         }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                DroprrSettings.shared.reloadIfNeeded()
+                Look.applyAppAppearance()
+                MacModel.current?.restartIfNeeded()
+            }
+        }
     }
 
     @MainActor
@@ -192,11 +199,16 @@ final class MacModel {
         }
         receiver.onItem = { [weak self] in self?.received($0) }
         receiver.onReceiveProgress = { [weak self] in self?.receiveProgress($0) }
+        receiver.localApiSend = { [weak self] peer, payloads in
+            guard let self else { throw CancellationError() }
+            return try await self.deliver(payloads, to: peer)
+        }
         receiver.browserAccess = browserAccess
         browserHost = BrowserHost(settings: settings, access: browserAccess, outbox: outbox)
         let host = browserHost!
         receiver.hostBridge = { request in await host.handle(request) }
         host.onChange = { [weak self] in self?.browserHostVersion += 1 }
+        host.onItem = { [weak self] in self?.received($0) }
         host.onBrowserJoined = { [weak self] name in
             guard let self else { return }
             self.connectedBrowser = name
@@ -254,9 +266,12 @@ final class MacModel {
 
     private func received(_ item: ReceivedItem) {
         // Like Windows: text and links are copied unless turned off; auto-copy adds files and images.
-        switch item.kind {
-        case .text, .url: if settings.copyTextAndLinks || settings.autoCopy { Clipboard.copy(item) }
-        case .file: if settings.autoCopy { Clipboard.copy(item) }
+        // Items sent from a browser are never auto-copied to the clipboard (manual Copy in RecentRow still works).
+        if !item.fromBrowser {
+            switch item.kind {
+            case .text, .url: if settings.copyTextAndLinks || settings.autoCopy { Clipboard.copy(item) }
+            case .file: if settings.autoCopy { Clipboard.copy(item) }
+            }
         }
         Motion.perform { recent.insert(item, at: 0) }
         recent = Array(recent.prefix(8))
@@ -279,26 +294,24 @@ final class MacModel {
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
-    /// LAN pairing (POST /pair/request): ask before pairing, showing the code both screens share.
+    @ObservationIgnored private var activePairPrompt: PairPromptController?
+
+    /// LAN pairing (POST /pair/request): ask before pairing in a non-blocking floating window, showing the shared code.
     private func confirmPairing(_ request: LANPairRequest) async -> Bool {
         #if DEBUG
         // Tests: DROPRR_AUTO_PAIR=accept|decline answers without a dialog.
         if let auto = ProcessInfo.processInfo.environment["DROPRR_AUTO_PAIR"] { return auto == "accept" }
         #endif
-        // No activation and no default button: a keystroke meant for another app must never accept.
-        let alert = NSAlert()
-        alert.messageText = "Pair with \(request.name)?"
-        alert.informativeText = "Make sure \(request.name) shows \(request.code). Only pair if you started this on that device."
-        let pair = alert.addButton(withTitle: "Pair")
-        pair.keyEquivalent = ""
-        let decline = alert.addButton(withTitle: "Decline")
-        decline.keyEquivalent = "\u{1b}"
-        alert.window.level = .floating
-        // The receiver answers "timed out" after 60 seconds; close the question then too.
-        let timeout = DispatchWorkItem { NSApp.abortModal() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: timeout)
-        defer { timeout.cancel() }
-        return alert.runModal() == .alertFirstButtonReturn
+        activePairPrompt?.resolve(false)
+        let controller = PairPromptController(request: request) { [weak self] controller in
+            if self?.activePairPrompt === controller { self?.activePairPrompt = nil }
+        }
+        activePairPrompt = controller
+        return await withTaskCancellationHandler {
+            await controller.wait()
+        } onCancel: {
+            Task { @MainActor in controller.resolve(false) }
+        }
     }
 
     func open(_ item: ReceivedItem) {
@@ -330,7 +343,7 @@ final class MacModel {
 
     func waiting(for peer: Peer) -> Int {
         _ = outboxVersion
-        return peer.isPhone || peer.isBrowser ? outbox.count(for: peer) : 0
+        return peer.usesOutbox ? outbox.count(for: peer) : 0
     }
 
     // MARK: Browser access
@@ -410,32 +423,61 @@ final class MacModel {
 
     // MARK: Sending
 
+    static let skippedFoldersMessage = "Folders aren't supported yet, so they were skipped."
+
+    static func isDirectory(_ url: URL) -> Bool {
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return true }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    static func filterOutFolders(_ urls: [URL]) -> (files: [URL], skippedFolders: Bool) {
+        var files: [URL] = []
+        var skipped = false
+        for url in urls {
+            if isDirectory(url) {
+                skipped = true
+            } else {
+                files.append(url)
+            }
+        }
+        return (files, skipped)
+    }
+
     func clipboardPayload() -> SendPayload? {
+        clipboardPayloadWithFolderCheck().payload
+    }
+
+    private func clipboardPayloadWithFolderCheck() -> (payload: SendPayload?, skippedFolders: Bool) {
         let pb = NSPasteboard.general
-        if let files = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !files.isEmpty {
-            return .files(files)
+        if let rawURLs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !rawURLs.isEmpty {
+            let (files, skipped) = Self.filterOutFolders(rawURLs)
+            return (files.isEmpty ? nil : .files(files), skipped)
         }
         if let string = pb.string(forType: .string), !string.isEmpty {
-            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let url = URL(string: trimmed), let scheme = url.scheme, ["http", "https"].contains(scheme.lowercased()) {
-                return .url(url)
+            if let url = Links.singleWebURL(string) {
+                return (.url(url), false)
             }
-            return .text(string)
+            return (.text(string), false)
         }
         if let image = NSImage(pasteboard: pb), let png = image.pngData {
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("Clipboard \(UUID().uuidString.prefix(6)).png")
             try? png.write(to: file)
-            return .files([file])
+            return (.files([file]), false)
         }
-        return nil
+        return (nil, false)
     }
 
     func sendClipboard(to peer: Peer) async {
-        guard let payload = clipboardPayload() else {
-            lastSendResult = "The clipboard is empty."
+        let (payload, skippedFolders) = clipboardPayloadWithFolderCheck()
+        guard let payload else {
+            lastSendResult = skippedFolders ? Self.skippedFoldersMessage : "The clipboard is empty."
             return
         }
         await send(payload, to: peer)
+        if skippedFolders, !(lastSendResult?.hasPrefix("Couldn't") ?? false) {
+            lastSendResult = Self.skippedFoldersMessage
+        }
     }
 
     func chooseFiles(for peer: Peer) {
@@ -452,7 +494,10 @@ final class MacModel {
         panel.prompt = prompt
         panel.message = message
         NSApp.activate(ignoringOtherApps: true)
-        return panel.runModal() == .OK ? panel.urls : []
+        guard panel.runModal() == .OK else { return [] }
+        let (files, skipped) = Self.filterOutFolders(panel.urls)
+        if skipped { lastSendResult = Self.skippedFoldersMessage }
+        return files
     }
 
     /// Sends several payloads in order, stopping at the first failure. Returns true if all arrived.
@@ -466,6 +511,32 @@ final class MacModel {
         return true
     }
 
+    /// A send through the local API (an AI assistant using the MCP server, for example): the same rules as the
+    /// Send window, without its status line. Returns the path it took: "wifi", "tailscale", or "queued".
+    func deliver(_ payloads: [SendPayload], to peer: Peer) async throws -> String {
+        func queue() throws -> String {
+            for payload in payloads { try outbox.enqueue(payload, for: peer) }
+            return "queued"
+        }
+        if peer.usesOutbox && !(peer.isPhone && LANDiscovery.shared.isAdvertising(peer) && !(peer.token ?? "").isEmpty) {
+            return try queue()
+        }
+        var sentAny = false
+        do {
+            let (client, _) = try await DroprrClient.connect(peer)
+            for payload in payloads {
+                try await payload.send(with: client)
+                sentAny = true
+            }
+            if let i = settings.peers.firstIndex(where: { $0.id == peer.id }) { settings.peers[i].lastPath = client.path.rawValue }
+            return client.path == .lan ? "wifi" : "tailscale"
+        } catch {
+            // A phone that stopped answering (Droprr closed) still gets it, as from the Send window.
+            if peer.isPhone, !sentAny, !Task.isCancelled { return try queue() }
+            throw error
+        }
+    }
+
     @ObservationIgnored private var sendTask: Task<Void, Never>?
 
     /// Stops the send in progress (Cancel on the status line).
@@ -475,9 +546,9 @@ final class MacModel {
 
     func send(_ payload: SendPayload, to peer: Peer) async {
         settings.lastPeerID = peer.id
-        // Phones can't receive in the background, so their items wait in the outbox, unless the phone
-        // is open on this network right now and has given this Mac a token (protocol 2).
-        if peer.isBrowser || peer.isPhone && !(LANDiscovery.shared.isAdvertising(peer) && !(peer.token ?? "").isEmpty) {
+        // Phones and browsers collect from the outbox, unless an iPhone is open on this network right now
+        // and has given this Mac a token (protocol 2).
+        if peer.usesOutbox && !(peer.isPhone && LANDiscovery.shared.isAdvertising(peer) && !(peer.token ?? "").isEmpty) {
             do {
                 try outbox.enqueue(payload, for: peer)
                 lastSendResult = nil   // the tile's "waiting" badge already shows it
@@ -519,5 +590,123 @@ private extension NSImage {
     var pngData: Data? {
         guard let tiff = tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else { return nil }
         return rep.representation(using: .png, properties: [:])
+    }
+}
+
+/// Non-blocking floating confirmation panel for incoming LAN pairing requests.
+/// Never runs a nested modal runloop and never assigns a default Return key equivalent so background typing cannot accept.
+@MainActor
+private final class PairPromptController: NSObject, NSWindowDelegate {
+    private let request: LANPairRequest
+    private let onCleanup: (PairPromptController) -> Void
+    private var panel: NSPanel?
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var resolved = false
+
+    init(request: LANPairRequest, onCleanup: @escaping (PairPromptController) -> Void) {
+        self.request = request
+        self.onCleanup = onCleanup
+        super.init()
+    }
+
+    func wait() async -> Bool {
+        await withCheckedContinuation { continuation in
+            if resolved {
+                continuation.resume(returning: false)
+                return
+            }
+            self.continuation = continuation
+            showPanel()
+            timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(60))
+                self?.resolve(false)
+            }
+        }
+    }
+
+    func resolve(_ accepted: Bool) {
+        guard !resolved else { return }
+        resolved = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        let window = panel
+        panel = nil
+        window?.delegate = nil
+        window?.orderOut(nil)
+        window?.close()
+        let cont = continuation
+        continuation = nil
+        onCleanup(self)
+        cont?.resume(returning: accepted)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        resolve(false)
+    }
+
+    private func showPanel() {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 220),
+            styleMask: [.titled, .closable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isMovableByWindowBackground = true
+        panel.delegate = self
+
+        let root = PairPromptView(request: request) { [weak self] accepted in
+            self?.resolve(accepted)
+        }
+        let host = NSHostingView(rootView: root)
+        panel.contentView = host
+        let size = host.fittingSize
+        if size.width > 0 && size.height > 0 {
+            panel.setContentSize(size)
+        }
+        panel.center()
+        panel.orderFrontRegardless()
+        self.panel = panel
+    }
+}
+
+private struct PairPromptView: View {
+    let request: LANPairRequest
+    let onAnswer: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.lg) {
+            HStack(spacing: Space.md) {
+                LogoBadge(size: 32)
+                Text("Pair with \(request.name)?")
+                    .font(Look.display(22))
+                    .lineLimit(2)
+            }
+            Text(request.code)
+                .font(.system(size: 28, weight: .bold, design: .monospaced))
+                .tracking(3)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, Space.xs)
+            Text("Make sure \(request.name) shows \(request.code). Only pair if you started this on that device.")
+                .font(.system(size: 13))
+                .foregroundStyle(Look.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: Space.md) {
+                Spacer()
+                Button("Decline") { onAnswer(false) }
+                    .buttonStyle(SecondaryStyle())
+                Button("Pair") { onAnswer(true) }
+                    .buttonStyle(PrimaryStyle())
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+        .lookRoot()
     }
 }

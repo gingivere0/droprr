@@ -58,6 +58,7 @@ struct PanelView: View {
         .frame(width: 340)
         .foregroundStyle(Look.ink)
         .lookRoot()
+        .onAppear { model.settings.reloadIfNeeded() }
         .motion(Motion.standard, value: model.lastSendResult)
     }
 

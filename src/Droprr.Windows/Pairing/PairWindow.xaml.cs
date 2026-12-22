@@ -122,7 +122,9 @@ public partial class PairWindow : Wpf.Ui.Controls.FluentWindow
         }
 
         Error.IsOpen = false;
-        var dns = tailscale is null ? null : TailscaleNetwork.MagicDnsName();
+        string? dns = null;
+        if (tailscale is not null && !TailscaleNetwork.TryGetCachedMagicDnsName(out dns))
+            _ = RefreshMagicDnsAsync(tailscale);
         if (CodeText(host, dns) is not { } codeText)
         {
             Code.Source = null;
@@ -146,6 +148,25 @@ public partial class PairWindow : Wpf.Ui.Controls.FluentWindow
         Details.Text = tailscale is null
             ? $"{_settings.DeviceName} · Wi-Fi · {host}"
             : $"{_settings.DeviceName} · {dns ?? host} · port {_settings.Port}";
+    }
+
+    bool _loadingDns;
+
+    async System.Threading.Tasks.Task RefreshMagicDnsAsync(string expectedTailscale)
+    {
+        if (_loadingDns)
+            return;
+        _loadingDns = true;
+        try
+        {
+            var dns = await TailscaleNetwork.MagicDnsNameAsync();
+            if (dns is not null && IsLoaded && TailscaleNetwork.FindAddresses().FirstOrDefault()?.ToString() == expectedTailscale)
+                ShowCode();
+        }
+        finally
+        {
+            _loadingDns = false;
+        }
     }
 
     async void OnAllow(object sender, RoutedEventArgs e)

@@ -7,11 +7,14 @@ protocol OutboxServing: AnyObject {
     /// JSON-ready items, oldest first: for the peer with `peerID` when the request used that peer's
     /// device token, otherwise for the named phone (main token). May register an unknown phone as a peer.
     func list(for deviceName: String?, peerID: UUID?, from remoteHost: String?) -> [[String: Any]]
-    /// With a `peerID`, only that peer's items are visible.
-    func file(id: String, peerID: UUID?) -> (url: URL, name: String, mimeType: String)?
+    /// With a `peerID`, only that peer's items are visible. Text and link items return in-memory UTF-8 `data`
+    /// without writing temporary files; file items return their stored `url`.
+    func file(id: String, peerID: UUID?) -> (url: URL?, data: Data?, name: String, mimeType: String)?
     func remove(id: String, peerID: UUID?) -> Bool
     /// Queues already-received items for the phone peer with this id (Mac share extension hand-off).
     func enqueue(_ items: [ReceivedItem], forPeerID id: String) throws
+    /// How many items wait for this peer.
+    func count(for peer: Peer) -> Int
 }
 
 /// A device introducing itself after scanning this desktop's pairing code (POST /pair).
@@ -79,6 +82,7 @@ struct ReceivedItem: Identifiable {
     var id = UUID()
     let kind: Kind
     var date = Date()
+    var fromBrowser = false
 
     var title: String {
         switch kind {
@@ -127,6 +131,9 @@ final class DroprrReceiver {
     /// Asks the person to confirm a LAN pairing; true to accept. Called on the main queue.
     /// The receiver answers 408 itself if this hasn't returned after 60 seconds.
     var onPairRequest: ((LANPairRequest) async -> Bool)?
+    /// The local API (ReceiverLocal.swift): sends to a peer the way the Send window does, and returns the path it
+    /// took ("wifi", "tailscale", or "queued"). Called on the main actor. nil (iPhone) turns /local/ off.
+    var localApiSend: ((Peer, [SendPayload]) async throws -> String)?
 
     init(settings: DroprrSettings, inbox: URL) {
         self.settings = settings
@@ -148,6 +155,7 @@ final class DroprrReceiver {
     func start() {
         do {
             try server.start(port: settings.port)
+            writeLocalConnectionFile()
         } catch {
             onStateChange(.stopped("Couldn't listen on port \(settings.port): \(error.localizedDescription)"))
         }
@@ -240,6 +248,8 @@ final class DroprrReceiver {
     // MARK: - Routing
 
     func precheck(_ request: HTTPServer.Request) -> HTTPServer.Response? {
+        // The local API has its own token, and answers only this Mac.
+        if Route(request).segments.first == "local" { return precheckLocal(request) }
         // Browser access: the page and its sign-in need no token; the browser port serves nothing else
         // except the endpoints a browser's cookie works on.
         if Self.isWebPath(request) { return browserAccess == nil ? .json(404, ["ok": false, "error": "not found"]) : nil }
@@ -301,11 +311,20 @@ final class DroprrReceiver {
     }
 
     /// Which token authorized the request: the main token or a paired device's token.
+    /// On the protocol-2 HTTPS listener, non-browser device tokens are bound to the peer's pinned 64-hex client cert.
     func authorization(_ request: HTTPServer.Request) -> DroprrSettings.Authorization? {
         if let token = cookieToken(request) { return settings.authorize(token) }
         let header = (request.header("authorization") ?? "").trimmingCharacters(in: .whitespaces)
         guard header.lowercased().hasPrefix("bearer ") else { return nil }
-        return settings.authorize(String(header.dropFirst(7)).trimmingCharacters(in: .whitespaces))
+        guard let auth = settings.authorize(String(header.dropFirst(7)).trimmingCharacters(in: .whitespaces)) else {
+            return nil
+        }
+        if request.secure, !request.browserPort, case .device(let id) = auth,
+           let info = settings.deviceAuthInfo(id), !info.web,
+           let pinned = info.fingerprint, pinned.count == 64 {
+            guard request.clientFingerprint?.lowercased() == pinned.lowercased() else { return nil }
+        }
+        return auth
     }
 
     func handleInbox(_ request: HTTPServer.Request, _ route: Route, _ outbox: OutboxServing) -> HTTPServer.Response {
@@ -327,7 +346,7 @@ final class DroprrReceiver {
             return outbox.remove(id: id, peerID: peerID) ? .json(200, ["ok": true]) : notFound
         }
         guard let file = outbox.file(id: id, peerID: peerID) else { return notFound }
-        var response = HTTPServer.Response(status: 200, body: Data(), contentType: file.mimeType)
+        var response = HTTPServer.Response(status: 200, body: file.data ?? Data(), contentType: file.mimeType)
         response.file = file.url
         if route.query["inline"] == "1", Self.inlineTypes.contains(file.mimeType.lowercased()) {
             // The page's View button: shown in place, sandboxed, and never as HTML or SVG.
@@ -348,6 +367,7 @@ final class DroprrReceiver {
 
     func handle(_ request: HTTPServer.Request) async -> HTTPServer.Response {
         let route = Route(request)
+        if route.segments.first == "local" { return await handleLocal(request, route) }
         if Self.isWebPath(request) { return await handleWeb(request, route as Any) }
         if request.path.hasPrefix("/host/") || request.path.hasPrefix("/api/"), let hostBridge {
             return await hostBridge(request)
@@ -391,8 +411,12 @@ final class DroprrReceiver {
                                "platform": DroprrSettings.platform, "protocol": 2].merging(settings.identityFields(includeLAN: false)) { a, _ in a })
         }
         do {
-            let items = try receive(request, into: inbox)
+            let fromBrowser = isBrowserRequest(request)
+            var items = try receive(request, into: inbox)
             guard !items.isEmpty else { throw Failure(400, "no items") }
+            if fromBrowser {
+                for i in items.indices { items[i].fromBrowser = true }
+            }
             for case .file(let url) in items.map(\.kind) { Links.quarantine(url) }
             let onItem = self.onItem
             DispatchQueue.main.async { items.forEach(onItem) }
@@ -421,7 +445,8 @@ final class DroprrReceiver {
 
     // LAN pairing state (ReceiverPairing.swift).
     let pairLock = NSLock()
-    var pairSession: PairSession?
+    var pairSessions: [String: PairSession] = [:]
+    var pairPrompting = false
     var pairStrikes: [String: [Date]] = [:]
 }
 

@@ -47,6 +47,8 @@ final class HTTPServer {
         var path: String
         var headers: [String: String]   // lowercased names
         var bodyFile: URL?
+        /// Streamed multipart parts already written directly to disk while receiving the HTTP body.
+        var multipartBox: MultipartUploadBox?
         var remoteHost: String?
         /// True when it arrived on an HTTPS listener (protocol 2, or the browser port).
         var secure = false
@@ -205,6 +207,8 @@ private final class HTTPConnection {
     private var buffer = Data()
     private var request: HTTPServer.Request?
     private var bodyHandle: FileHandle?
+    private var bodyCleanupDir: URL?
+    private var multipartParser: MultipartStreamParser?
     private var remaining = 0
     private var chunked = false
     /// Chunked: the current chunk's data is done and its CRLF is still due.
@@ -286,9 +290,15 @@ private final class HTTPConnection {
         queue?.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    /// Free space: the smaller of the temporary folder's volume (bodies land there first) and the save folder's.
-    private func freeSpace() -> Int64? {
-        let urls = [FileManager.default.temporaryDirectory] + (server.saveDirectory.map { [$0] } ?? [])
+    /// Free space on the volume where this request's body lands.
+    private func freeSpace(streamingToSaveDir: Bool = false) -> Int64? {
+        let urls: [URL]
+        if streamingToSaveDir, let saveDir = server.saveDirectory {
+            try? FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+            urls = [saveDir]
+        } else {
+            urls = [FileManager.default.temporaryDirectory] + (server.saveDirectory.map { [$0] } ?? [])
+        }
         let values = urls.compactMap { url -> Int64? in
             let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
             return v?.volumeAvailableCapacityForImportantUsage ?? v?.volumeAvailableCapacity.map(Int64.init)
@@ -337,20 +347,52 @@ private final class HTTPConnection {
                 respond(.json(413, ["ok": false, "error": "request too large"]))
                 return
             }
-            // A multipart body is copied out of its temp file, so it briefly needs twice its size.
-            let copies: Int64 = req.header("content-type")?.lowercased().hasPrefix("multipart/") == true ? 2 : 1
-            let (needed, overflow) = Int64(remaining).multipliedReportingOverflow(by: copies)
-            if (chunked || remaining > 0), let free = freeSpace(), overflow || free - needed < Self.minimumFreeSpace {
+            let contentType = req.header("content-type") ?? ""
+            let mime = contentType.split(separator: ";").first
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+            let isMultipart = mime == "multipart/form-data"
+            let pathOnly = req.path.split(separator: "?").first.map(String.init) ?? req.path
+            let toOutbox = pathOnly.hasPrefix("/outbox/")
+            let streamToSaveDir = isMultipart && !toOutbox && server.saveDirectory != nil
+
+            // Multipart file parts now stream directly to disk on the target volume (1 copy, never 2).
+            let needed = Int64(remaining)
+            if (chunked || remaining > 0), let free = freeSpace(streamingToSaveDir: streamToSaveDir),
+               free - needed < Self.minimumFreeSpace {
                 respond(.json(507, ["ok": false, "error": "not enough disk space"]))
                 return
             }
-            if chunked || remaining > 0 {
-                let file = FileManager.default.temporaryDirectory.appendingPathComponent("droprr-recv-\(UUID().uuidString)")
-                FileManager.default.createFile(atPath: file.path, contents: nil)
+            if isMultipart {
+                guard chunked || remaining > 0 else {
+                    respond(.json(400, ["ok": false, "error": "empty body"]))
+                    return
+                }
+                guard let boundary = DroprrReceiver.parameter("boundary", in: contentType),
+                      !boundary.isEmpty, boundary.count <= 256 else {
+                    respond(.json(400, ["ok": false, "error": "missing multipart boundary"]))
+                    return
+                }
+                let stagingParent = toOutbox ? FileManager.default.temporaryDirectory
+                    : (server.saveDirectory ?? FileManager.default.temporaryDirectory)
+                do {
+                    multipartParser = try MultipartStreamParser(boundary: boundary, stagingParent: stagingParent)
+                } catch {
+                    respond(.json(507, ["ok": false, "error": "not enough disk space"]))
+                    return
+                }
+                reportsProgress = server.onBodyProgress != nil && req.method == "POST"
+                    && (pathOnly == "/send" || pathOnly == "/send/")
+                progressTotal = chunked ? nil : remaining
+                if req.header("expect")?.lowercased() == "100-continue" {
+                    connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+                }
+            } else if chunked || remaining > 0 {
+                let (file, cleanupDir) = Self.makeBodyTempFile(in: (!toOutbox && remaining > 16 << 20) ? server.saveDirectory : nil)
+                bodyCleanupDir = cleanupDir
                 bodyHandle = try? FileHandle(forWritingTo: file)
                 request?.bodyFile = file
                 reportsProgress = server.onBodyProgress != nil && req.method == "POST"
-                    && req.path.split(separator: "?").first.map { $0 == "/send" || $0 == "/send/" } == true
+                    && (pathOnly == "/send" || pathOnly == "/send/")
                 progressTotal = chunked ? nil : remaining
                 if req.header("expect")?.lowercased() == "100-continue" {
                     connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
@@ -358,10 +400,24 @@ private final class HTTPConnection {
             }
         }
         let done = chunked ? drainChunked() : drainFixed()
-        if finished { return }   // rejected while reading (too large or disk full)
+        if finished { return }   // rejected while reading (too large, malformed, or disk full)
         if done {
             try? bodyHandle?.close()
             bodyHandle = nil
+            if let parser = multipartParser {
+                multipartParser = nil
+                do {
+                    request?.multipartBox = try parser.finish()
+                } catch let failure as DroprrReceiver.Failure {
+                    endProgress()
+                    respond(.json(failure.status, ["ok": false, "error": failure.message]))
+                    return
+                } catch {
+                    endProgress()
+                    respond(.json(400, ["ok": false, "error": "malformed multipart body"]))
+                    return
+                }
+            }
             endProgress()
             dispatch()
         } else {
@@ -413,27 +469,63 @@ private final class HTTPConnection {
         }
     }
 
+    private static func makeBodyTempFile(in preferredVolumeDir: URL?) -> (file: URL, cleanupDir: URL?) {
+        if let dir = preferredVolumeDir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let repl = try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                                       appropriateFor: dir, create: true) {
+                let file = repl.appendingPathComponent("droprr-recv-\(UUID().uuidString)")
+                if FileManager.default.createFile(atPath: file.path, contents: nil) {
+                    return (file, repl)
+                }
+                try? FileManager.default.removeItem(at: repl)
+            }
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("droprr-recv-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+        return (file, nil)
+    }
+
     /// Writes body bytes, enforcing the request's size limit and the free-space floor as it goes.
     private func writeBody(_ data: Data) -> Bool {
         bodyBytes += data.count
         if bodyBytes > limit {
+            multipartParser?.rollback()
+            multipartParser = nil
             respond(.json(413, ["ok": false, "error": "request too large"]))
             return false
         }
         bytesSinceSpaceCheck += data.count
         if bytesSinceSpaceCheck > 64 << 20 {
             bytesSinceSpaceCheck = 0
-            if let free = freeSpace(), free < Self.minimumFreeSpace {
+            if let free = freeSpace(streamingToSaveDir: multipartParser != nil), free < Self.minimumFreeSpace {
+                multipartParser?.rollback()
+                multipartParser = nil
                 respond(.json(507, ["ok": false, "error": "not enough disk space"]))
                 return false
             }
         }
-        do {
-            try bodyHandle?.write(contentsOf: data)
-        } catch {
-            // Disk full (or similar) mid-transfer: say so instead of keeping a short file.
-            respond(.json(507, ["ok": false, "error": "not enough disk space"]))
-            return false
+        if let parser = multipartParser {
+            do {
+                try parser.append(data)
+            } catch let failure as DroprrReceiver.Failure {
+                multipartParser = nil
+                respond(.json(failure.status, ["ok": false, "error": failure.message]))
+                return false
+            } catch {
+                parser.rollback()
+                multipartParser = nil
+                respond(.json(400, ["ok": false, "error": "malformed multipart body"]))
+                return false
+            }
+        } else {
+            do {
+                try bodyHandle?.write(contentsOf: data)
+            } catch {
+                // Disk full (or similar) mid-transfer: say so instead of keeping a short file.
+                respond(.json(507, ["ok": false, "error": "not enough disk space"]))
+                return false
+            }
         }
         if reportsProgress, Date().timeIntervalSince(lastProgress) >= 0.2 {
             lastProgress = Date()
@@ -532,9 +624,17 @@ private final class HTTPConnection {
         if retainSelf != nil { server.connectionClosed() }
         timeout?.cancel()
         timeout = nil
+        multipartParser?.rollback()
+        multipartParser = nil
+        request?.multipartBox?.cleanup()
+        request?.multipartBox = nil
         try? bodyHandle?.close()
         bodyHandle = nil
         if let file = request?.bodyFile { try? FileManager.default.removeItem(at: file) }
+        if let dir = bodyCleanupDir {
+            try? FileManager.default.removeItem(at: dir)
+            bodyCleanupDir = nil
+        }
         retainSelf = nil
     }
 }

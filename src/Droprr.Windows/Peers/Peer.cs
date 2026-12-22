@@ -40,14 +40,19 @@ public sealed class Peer
     [JsonIgnore]
     public string PathLabel => LastPath.Label();
 
-    // Phones can't listen, so sends to them are queued in the Outbox until they check in. Browsers (Browser
-    // access) are queued the same way. Settings' iPhone switch sets it: on makes the peer an iPhone (a browser
-    // stays a browser), off makes a phone or browser a device of unknown platform again.
+    // Phones and browsers don't listen permanently for incoming sends, so items sent to them wait in the Outbox
+    // (a phone open on this Wi-Fi can still take a direct send when it offered a token).
+    [JsonIgnore]
+    public bool IsQueueOnly => Platform is DevicePlatform.IOS or DevicePlatform.Web;
+
+    // Settings' iPhone switch and backwards-compatible alias: true for queue-only peers (iPhones and browsers);
+    // on makes a non-browser peer an iPhone (a browser stays a browser), off makes a queue-only peer a device of
+    // unknown platform again.
     [JsonIgnore]
     public bool IsPhone
     {
-        get => Platform is DevicePlatform.IOS or DevicePlatform.Web;
-        set => Platform = value ? (IsBrowser ? Platform : DevicePlatform.IOS) : (IsPhone ? DevicePlatform.Unknown : Platform);
+        get => IsQueueOnly;
+        set => Platform = value ? (IsBrowser ? Platform : DevicePlatform.IOS) : (IsQueueOnly ? DevicePlatform.Unknown : Platform);
     }
 
     [JsonIgnore]
@@ -68,15 +73,15 @@ public sealed class Peer
 
     // Computers have an address, port, and token to edit in Settings; phones and browsers don't.
     [JsonIgnore]
-    public bool HasDetails => !IsPhone;
+    public bool HasDetails => !IsQueueOnly;
 
-    // A computer needs a token to be sent to; phones are queued instead.
+    // A computer needs a token to be sent to; phones and browsers are queued instead.
     [JsonIgnore]
-    public bool IsPaired => IsPhone || Token.Length > 0;
+    public bool IsPaired => IsQueueOnly || Token.Length > 0;
 
     [JsonIgnore]
     public string Note => !IsPaired ? "Missing Token"
-        : !IsPhone ? Address
+        : !IsQueueOnly ? Address
         : Waiting > 0 ? $"{(IsBrowser ? "Browser" : "iPhone")} · {Waiting} waiting"
         : IsBrowser ? "Browser"
         : "iPhone";
@@ -98,4 +103,21 @@ public sealed class Peer
     public bool HasIdentity(string? id, string? fingerprint) =>
         (id is { Length: > 0 } && Id == id)
         || (fingerprint is { Length: > 0 } && Fingerprint.Equals(fingerprint, StringComparison.OrdinalIgnoreCase));
+
+    // A detached copy for UI views, so editing or updating Waiting never mutates a shared AppSettings snapshot.
+    public Peer Clone() => new()
+    {
+        Name = Name,
+        Host = Host,
+        Port = Port,
+        Token = Token,
+        AcceptToken = AcceptToken,
+        Platform = Platform,
+        Id = Id,
+        Fingerprint = Fingerprint,
+        TlsPort = TlsPort,
+        Lan = new List<string>(Lan),
+        LastPath = LastPath,
+        Waiting = Waiting,
+    };
 }

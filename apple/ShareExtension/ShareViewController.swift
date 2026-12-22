@@ -33,6 +33,7 @@ final class ShareModel {
 
     init(context: NSExtensionContext?) {
         self.context = context
+        settings.reloadIfNeeded()
     }
 
     var summary: String {
@@ -42,6 +43,7 @@ final class ShareModel {
     }
 
     func load() async {
+        settings.reload()
         payloads = await SharedItems.payloads(from: context?.inputItems as? [NSExtensionItem] ?? [])
         loading = false
     }
@@ -64,7 +66,16 @@ final class ShareModel {
             context?.completeRequest(returningItems: nil)
         } catch {
             progress = nil
-            status = "Couldn't send: \(error.localizedDescription)"
+            let unreachable: Bool = {
+                if error is URLError { return true }
+                if case DroprrError.unreachable = error { return true }
+                return false
+            }()
+            if peer.isPhone && unreachable {
+                status = "Open Droprr on \(peer.name) on this Wi-Fi to send to it."
+            } else {
+                status = "Couldn't send: \(error.localizedDescription)"
+            }
             UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
     }
@@ -80,7 +91,9 @@ struct ShareView: View {
 
     @State private var selectedID: UUID?
 
-    private var desktops: [Peer] { model.settings.peers.filter { !$0.isPhone } }
+    private var desktops: [Peer] {
+        model.settings.peers.filter { (!$0.isPhone || !($0.token ?? "").isEmpty) && !$0.isBrowser }
+    }
     private var selected: Peer? {
         desktops.first { $0.id == selectedID } ?? desktops.first { $0.id == model.settings.lastPeerID } ?? desktops.first
     }
@@ -102,7 +115,9 @@ struct ShareView: View {
 
 
                     if desktops.isEmpty {
-                        Text("Open the Droprr app and add a computer first.")
+                        Text(model.settings.peers.contains(where: \.isBrowser)
+                             ? "Open the Droprr app to send to a browser, or pair a computer first."
+                             : "Open the Droprr app and add a computer first.")
                             .foregroundStyle(.secondary)
                     }
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: Space.md), GridItem(.flexible(), spacing: Space.md)], spacing: Space.md) {

@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "claude/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dotnet-windows:
+    name: Windows (.NET 10)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+          dotnet-quality: ga
+      - run: dotnet build Droprr.slnx -c Release --nologo
+      - run: dotnet test tests/Droprr.Windows.Tests/Droprr.Windows.Tests.csproj -c Release --nologo
+
+  node:
+    name: MCP, WebRTC & Relay (Node)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test mcp/test/*.test.mjs
+
+  apple:
+    name: Apple Core (Swift)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift package tests
+        working-directory: apple
+        run: swift test

@@ -17,6 +17,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
     private let settings: DroprrSettings
     private let access: BrowserAccess
     private let outbox: OutboxServing
+    private let uploads = BrowserUploadStore()
     private var webView: WKWebView?
     private let gate: String = {
         var bytes = [UInt8](repeating: 0, count: 32)
@@ -32,6 +33,8 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
     var onChange: () -> Void = {}
     /// A browser joined with the join secret (its peer name), for the window's "Connected" confirmation.
     var onBrowserJoined: (String) -> Void = { _ in }
+    /// A file finished streaming directly from a browser upload without bouncing through loopback HTTP.
+    var onItem: (ReceivedItem) -> Void = { _ in }
 
     init(settings: DroprrSettings, access: BrowserAccess, outbox: OutboxServing) {
         self.settings = settings
@@ -157,6 +160,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
     func stop() {
         webView?.stopLoading()
         webView = nil
+        uploads.removeAll()
     }
 
     /// Tells the page to read its config again (a code opened or closed, or the relay changed).
@@ -187,6 +191,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
     /// The page crashed or was killed: load it again.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         hostLog.error("page process ended; loading it again")
+        uploads.removeAll()
         // It's no longer talking to any browser.
         if !online.isEmpty {
             online = []
@@ -260,16 +265,11 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
             }
             return .json(200, ["ok": true])
         case ("POST", "/api/invite"):
-            // A connected browser's Show QR code (host.js only asks for an accepted browser). Holds the join secret
-            // for 10 minutes: the same secret if Pair a phone has it open, and closing that window doesn't end this one.
+            // Only return a join link while Pair a phone is already open on the Mac; never open a new join secret remotely.
             return await MainActor.run {
-                let wasOpen = access.secret != nil
-                access.openJoin()
-                if !wasOpen {
-                    configChanged()
-                    onChange()
+                guard access.secret != nil, let link = joinLink else {
+                    return .json(200, ["ok": false, "error": "open Pair a phone on the Mac first"])
                 }
-                guard let link = joinLink else { return .json(503, ["ok": false, "error": "not ready"]) }
                 return .json(200, ["ok": true, "link": link])
             }
         case ("POST", "/api/hello"):
@@ -279,7 +279,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
         default:
             break
         }
-        // /api/p/<peer>/send and /api/p/<peer>/inbox[/<id>]
+        // /api/p/<peer>/send, /api/p/<peer>/upload[/<uploadID>[/finish]], and /api/p/<peer>/inbox[/<id>]
         let parts = path.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
         guard parts.count >= 4, parts[0] == "api", parts[1] == "p",
               let peer = await MainActor.run(body: { settings.peers.first { $0.isBrowser && $0.deviceID == parts[2] } }) else {
@@ -287,6 +287,9 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
         }
         if parts[3] == "send", parts.count == 4, request.method == "POST" {
             return await forwardSend(request, as: peer)
+        }
+        if parts[3] == "upload" {
+            return await handleUpload(request, parts: parts, peerDeviceID: parts[2])
         }
         guard parts[3] == "inbox" else { return .json(404, ["ok": false, "error": "not found"]) }
         if parts.count == 4, request.method == "GET" {
@@ -296,12 +299,172 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
         if request.method == "DELETE" {
             return outbox.remove(id: parts[4], peerID: peer.id) ? .json(200, ["ok": true]) : .json(404, ["ok": false, "error": "not found"])
         }
-        guard request.method == "GET", let file = outbox.file(id: parts[4], peerID: peer.id) else {
+        guard request.method == "GET", let download = outbox.file(id: parts[4], peerID: peer.id) else {
             return .json(404, ["ok": false, "error": "not found"])
         }
+        let query = DroprrReceiver.Route(request).query
+        if query["offset"] != nil || query["length"] != nil {
+            guard let offset = query["offset"].flatMap(Int64.init), offset >= 0,
+                  let length = query["length"].flatMap(Int.init), length >= 0 else {
+                return .json(400, ["ok": false, "error": "bad range"])
+            }
+            let maxSlice = min(length, 4 << 20)
+            if let mem = download.data {
+                if maxSlice == 0 || offset >= Int64(mem.count) {
+                    return HTTPServer.Response(status: 200, body: Data(), contentType: "application/octet-stream")
+                }
+                let start = Int(offset)
+                let end = min(mem.count, start + maxSlice)
+                return HTTPServer.Response(status: 200, body: Data(mem[start..<end]), contentType: "application/octet-stream")
+            }
+            guard let fileURL = download.url, let handle = try? FileHandle(forReadingFrom: fileURL) else {
+                return .json(404, ["ok": false, "error": "not found"])
+            }
+            defer { try? handle.close() }
+            let fileSize = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            if maxSlice == 0 || offset >= fileSize {
+                return HTTPServer.Response(status: 200, body: Data(), contentType: "application/octet-stream")
+            }
+            do {
+                try handle.seek(toOffset: UInt64(offset))
+                let slice = try handle.read(upToCount: maxSlice) ?? Data()
+                return HTTPServer.Response(status: 200, body: slice, contentType: "application/octet-stream")
+            } catch {
+                return .json(500, ["ok": false, "error": "read error"])
+            }
+        }
+        if let mem = download.data {
+            return HTTPServer.Response(status: 200, body: mem, contentType: download.mimeType)
+        }
         var response = HTTPServer.Response(status: 200, body: Data(), contentType: "application/octet-stream")
-        response.file = file.url
+        response.file = download.url
         return response
+    }
+
+    private nonisolated static let minimumFreeSpace: Int64 = 1_000_000_000
+
+    private nonisolated static func availableSpace(at directory: URL) -> Int64? {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacityForImportantUsage ?? values?.volumeAvailableCapacity.map(Int64.init)
+    }
+
+    private nonisolated func handleUpload(_ request: HTTPServer.Request, parts: [String], peerDeviceID: String) async -> HTTPServer.Response {
+        // POST /api/p/<peer>/upload — start chunked upload
+        if parts.count == 4, request.method == "POST" {
+            let bodyJSON = json(request)
+            let expectedSize: Int64?
+            if let sizeHeader = request.header("x-droprr-size")?.trimmingCharacters(in: .whitespaces), !sizeHeader.isEmpty {
+                guard let parsed = Int64(sizeHeader), parsed >= 0 else {
+                    return .json(400, ["ok": false, "error": "bad size"])
+                }
+                expectedSize = parsed
+            } else if let num = bodyJSON["size"] as? NSNumber {
+                guard num.int64Value >= 0 else {
+                    return .json(400, ["ok": false, "error": "bad size"])
+                }
+                expectedSize = num.int64Value
+            } else {
+                expectedSize = nil
+            }
+
+            let inboxDir = await MainActor.run { MacModel.inbox }
+            if let free = Self.availableSpace(at: inboxDir) {
+                let reserve = expectedSize ?? 0
+                let (needed, overflow) = reserve.addingReportingOverflow(Self.minimumFreeSpace)
+                if overflow || free < needed {
+                    return .json(507, ["ok": false, "error": "not enough disk space"])
+                }
+            }
+
+            let rawName = request.header("x-droprr-filename").map { $0.removingPercentEncoding ?? $0 }
+                ?? (bodyJSON["name"] as? String) ?? ""
+            let mime = (request.header("x-droprr-type") ?? request.header("content-type") ?? "")
+                .split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+            do {
+                let uploadID = try uploads.begin(peerDeviceID: peerDeviceID, inboxDir: inboxDir,
+                                                 name: rawName, mime: mime, expectedSize: expectedSize)
+                return .json(200, ["ok": true, "upload": uploadID])
+            } catch {
+                return .json(507, ["ok": false, "error": "not enough disk space"])
+            }
+        }
+
+        // POST /api/p/<peer>/upload/<uploadID> — append chunk
+        if parts.count == 5, request.method == "POST" {
+            let inboxDir = await MainActor.run { MacModel.inbox }
+            if let free = Self.availableSpace(at: inboxDir), free < Self.minimumFreeSpace {
+                uploads.abort(id: parts[4], peerDeviceID: peerDeviceID)
+                return .json(507, ["ok": false, "error": "not enough disk space"])
+            }
+            switch uploads.appendChunk(id: parts[4], peerDeviceID: peerDeviceID, bodyFile: request.bodyFile) {
+            case .ok:
+                return .json(200, ["ok": true])
+            case .notFound:
+                return .json(404, ["ok": false, "error": "not found"])
+            case .sizeExceeded:
+                return .json(400, ["ok": false, "error": "size exceeded"])
+            case .diskFull:
+                return .json(507, ["ok": false, "error": "not enough disk space"])
+            }
+        }
+
+        // DELETE /api/p/<peer>/upload/<uploadID> — abort & clean up
+        if parts.count == 5, request.method == "DELETE" {
+            uploads.abort(id: parts[4], peerDeviceID: peerDeviceID)
+            return .json(200, ["ok": true])
+        }
+
+        // POST /api/p/<peer>/upload/<uploadID>/finish — verify size, move into inbox, quarantine & notify
+        if parts.count == 6, parts[5] == "finish", request.method == "POST" {
+            guard let completed = uploads.takeForFinish(id: parts[4], peerDeviceID: peerDeviceID) else {
+                return .json(404, ["ok": false, "error": "not found"])
+            }
+            try? completed.handle.close()
+            let cleanupTemp = {
+                try? FileManager.default.removeItem(at: completed.tempURL)
+                if let dir = completed.cleanupDir { try? FileManager.default.removeItem(at: dir) }
+            }
+            let validSize: Bool
+            if let expected = completed.expectedSize {
+                validSize = completed.written == expected && completed.written >= 0
+            } else {
+                validSize = completed.written > 0
+            }
+            guard validSize else {
+                cleanupTemp()
+                return .json(400, ["ok": false, "error": "incomplete upload"])
+            }
+            let bodyJSON = json(request)
+            let suppliedName = !completed.name.isEmpty ? completed.name
+                : (request.header("x-droprr-filename").map { $0.removingPercentEncoding ?? $0 }
+                    ?? (bodyJSON["name"] as? String) ?? "")
+            var filename = suppliedName.isEmpty ? DroprrReceiver.fallbackName() : suppliedName
+            if (filename as NSString).pathExtension.isEmpty {
+                if let mappedExt = DroprrReceiver.rawExtensions[completed.mime] {
+                    filename += ".\(mappedExt)"
+                } else if suppliedName.isEmpty {
+                    filename += ".bin"
+                }
+            }
+            let inboxDir = await MainActor.run { MacModel.inbox }
+            do {
+                let dest = try DroprrReceiver.saveUnique(filename, in: inboxDir) {
+                    try FileManager.default.moveItem(at: completed.tempURL, to: $0)
+                }
+                if let dir = completed.cleanupDir { try? FileManager.default.removeItem(at: dir) }
+                Links.quarantine(dest)
+                await MainActor.run {
+                    self.onItem(ReceivedItem(kind: .file(dest), fromBrowser: true))
+                }
+                return .json(200, ["ok": true])
+            } catch {
+                cleanupTemp()
+                return .json(500, ["ok": false, "error": "receiver error"])
+            }
+        }
+
+        return .json(404, ["ok": false, "error": "not found"])
     }
 
     /// A browser introduced itself over its data channel. With a token from an earlier visit it's the browser peer
@@ -361,6 +524,147 @@ final class BrowserHost: NSObject, WKNavigationDelegate {
 }
 
 private let hostLog = Logger(subsystem: "droprr", category: "host")
+
+private final class BrowserUploadStore {
+    struct Session {
+        let id: String
+        let peerDeviceID: String
+        let tempURL: URL
+        let cleanupDir: URL?
+        let handle: FileHandle
+        let name: String
+        let mime: String
+        let expectedSize: Int64?
+        var written: Int64
+        var updated: Date
+    }
+
+    enum AppendResult {
+        case ok
+        case notFound
+        case sizeExceeded
+        case diskFull
+    }
+
+    private static let idleExpiry: TimeInterval = 60 * 60
+    private let lock = NSLock()
+    private var sessions: [String: Session] = [:]
+
+    deinit {
+        removeAll()
+    }
+
+    func begin(peerDeviceID: String, inboxDir: URL, name: String, mime: String, expectedSize: Int64?) throws -> String {
+        pruneIdle()
+        let id = UUID().uuidString.lowercased()
+        try? FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        let cleanupDir = try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                                      appropriateFor: inboxDir, create: true)
+        let baseDir = cleanupDir ?? FileManager.default.temporaryDirectory
+        let tempURL = baseDir.appendingPathComponent("droprr-webup-\(id)")
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+            if let cleanupDir { try? FileManager.default.removeItem(at: cleanupDir) }
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: tempURL)
+            let session = Session(id: id, peerDeviceID: peerDeviceID, tempURL: tempURL, cleanupDir: cleanupDir,
+                                  handle: handle, name: name, mime: mime, expectedSize: expectedSize,
+                                  written: 0, updated: Date())
+            lock.withLock { sessions[id] = session }
+            return id
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            if let cleanupDir { try? FileManager.default.removeItem(at: cleanupDir) }
+            throw error
+        }
+    }
+
+    func appendChunk(id: String, peerDeviceID: String, bodyFile: URL?) -> AppendResult {
+        let chunkLength: Int64
+        if let bodyFile {
+            chunkLength = ((try? FileManager.default.attributesOfItem(atPath: bodyFile.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        } else {
+            chunkLength = 0
+        }
+
+        return lock.withLock {
+            guard var session = sessions[id], session.peerDeviceID == peerDeviceID else {
+                return .notFound
+            }
+            if let expected = session.expectedSize, session.written + chunkLength > expected {
+                sessions.removeValue(forKey: id)
+                destroy(session)
+                return .sizeExceeded
+            }
+            if let bodyFile, chunkLength > 0 {
+                guard let input = try? FileHandle(forReadingFrom: bodyFile) else {
+                    sessions.removeValue(forKey: id)
+                    destroy(session)
+                    return .diskFull
+                }
+                defer { try? input.close() }
+                do {
+                    while let data = try input.read(upToCount: 1 << 20), !data.isEmpty {
+                        try session.handle.write(contentsOf: data)
+                        session.written += Int64(data.count)
+                    }
+                } catch {
+                    sessions.removeValue(forKey: id)
+                    destroy(session)
+                    return .diskFull
+                }
+            }
+            session.updated = Date()
+            sessions[id] = session
+            return .ok
+        }
+    }
+
+    func takeForFinish(id: String, peerDeviceID: String) -> Session? {
+        lock.withLock {
+            guard let session = sessions[id], session.peerDeviceID == peerDeviceID else { return nil }
+            sessions.removeValue(forKey: id)
+            return session
+        }
+    }
+
+    func abort(id: String, peerDeviceID: String) {
+        let removed: Session? = lock.withLock {
+            guard let session = sessions[id], session.peerDeviceID == peerDeviceID else { return nil }
+            sessions.removeValue(forKey: id)
+            return session
+        }
+        if let removed { destroy(removed) }
+    }
+
+    func removeAll() {
+        let all = lock.withLock { () -> [Session] in
+            let values = Array(sessions.values)
+            sessions.removeAll()
+            return values
+        }
+        all.forEach(destroy)
+    }
+
+    private func pruneIdle() {
+        let now = Date()
+        let stale = lock.withLock { () -> [Session] in
+            let expired = sessions.values.filter { now.timeIntervalSince($0.updated) > Self.idleExpiry }
+            for item in expired { sessions.removeValue(forKey: item.id) }
+            return expired
+        }
+        stale.forEach(destroy)
+    }
+
+    private func destroy(_ session: Session) {
+        try? session.handle.close()
+        try? FileManager.default.removeItem(at: session.tempURL)
+        if let dir = session.cleanupDir {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+}
 
 private final class ConsoleLog: NSObject, WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {

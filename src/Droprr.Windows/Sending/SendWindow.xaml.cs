@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Interop;
 using Microsoft.Win32;
 using Wpf.Ui.Controls;
 
@@ -18,9 +20,22 @@ public sealed record FileEntry(string FullPath)
 
 public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
 {
+    const int WmClipboardUpdate = 0x031D;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
     AppSettings _settings;
     readonly ObservableCollection<FileEntry> _files = new();
     readonly ObservableCollection<Peer> _peers = new();
+    IntPtr _hwnd;
+    HwndSource? _hwndSource;
+    bool _clipboardListening;
 
     // Keyboard: Enter or Space on the Add a device tile opens the one code too.
     protected override void OnPreviewKeyDown(KeyEventArgs e)
@@ -60,11 +75,10 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
             if (PeerBox.SelectedItem is AddDeviceTile)
                 PeerBox.SelectedItem = e.RemovedItems.OfType<Peer>().FirstOrDefault() ?? _peers.FirstOrDefault();
         };
-        var clipboardCheck = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        clipboardCheck.Tick += (_, _) => UpdateSendClipboard();
+        SourceInitialized += OnSourceInitialized;
         Activated += (_, _) => UpdateSendClipboard();
-        Loaded += (_, _) => { UpdateSendClipboard(); clipboardCheck.Start(); };
-        Closed += (_, _) => clipboardCheck.Stop();
+        Loaded += (_, _) => UpdateSendClipboard();
+        Closed += OnWindowClosed;
         FileList.ItemsSource = _files;
         _files.CollectionChanged += (_, _) => DropHint.Visibility = _files.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         AddPaths(files);
@@ -167,37 +181,66 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
             list.Clear();
     }
 
+    void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        _hwnd = new WindowInteropHelper(this).Handle;
+        if (_hwnd == IntPtr.Zero)
+            return;
+        _hwndSource = HwndSource.FromHwnd(_hwnd);
+        _hwndSource?.AddHook(WndProc);
+        _clipboardListening = AddClipboardFormatListener(_hwnd);
+    }
+
+    void OnWindowClosed(object? sender, EventArgs e)
+    {
+        if (_clipboardListening && _hwnd != IntPtr.Zero)
+        {
+            RemoveClipboardFormatListener(_hwnd);
+            _clipboardListening = false;
+        }
+        _hwndSource?.RemoveHook(WndProc);
+        _hwndSource = null;
+    }
+
+    IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmClipboardUpdate)
+            UpdateSendClipboard();
+        return IntPtr.Zero;
+    }
+
     void ShowPeers()
     {
         var selected = (PeerBox.SelectedItem as Peer)?.Name;
         _peers.Clear();
         foreach (var peer in _settings.Peers)
         {
-            peer.Waiting = peer.IsPhone ? Outbox.List(peer.Name).Count : 0;
-            _peers.Add(peer);
+            var view = peer.Clone();
+            view.Waiting = view.IsQueueOnly ? Outbox.List(view.Name).Count : 0;
+            _peers.Add(view);
         }
         PeerBox.SelectedItem = _peers.FirstOrDefault(p => p.Name == selected) ?? _peers.FirstOrDefault();
         // The Add a device tile is always there, so there's no separate empty state.
         EmptyState.Visibility = Visibility.Collapsed;
     }
 
-    // A phone fetched an item, or one was queued: its "N waiting" badge changes. Only then, since showing the devices
-    // again resets the list.
+    // A phone or browser fetched an item, or one was queued: its "N waiting" badge changes. Only then, since showing
+    // the devices again resets the list.
     void OnOutboxChanged()
     {
-        if (_peers.Any(p => p.IsPhone && p.Waiting != Outbox.List(p.Name).Count))
+        if (_peers.Any(p => p.IsQueueOnly && p.Waiting != Outbox.List(p.Name).Count))
             ShowPeers();
     }
 
-    // The "N waiting x" badge on a phone's card clears that phone's queue right away.
+    // The "N waiting x" badge on a device's card clears its queue right away.
     void OnClearWaiting(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is not Peer { IsPhone: true } phone)
+        if ((sender as FrameworkElement)?.DataContext is not Peer { IsQueueOnly: true } queued)
             return;
         if (Application.Current is App app)
-            app.ClearWaiting(phone.Name);
+            app.ClearWaiting(queued.Name);
         else
-            Outbox.Clear(phone.Name);
+            Outbox.Clear(queued.Name);
         ShowPeers();
     }
 
@@ -253,7 +296,7 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
     {
         static bool Overlap(string a, string b) => a.Contains(b, StringComparison.OrdinalIgnoreCase) || b.Contains(a, StringComparison.OrdinalIgnoreCase);
         var tailscale = TailscaleNetwork.FindAddresses().Count > 0;
-        var other = _peers.FirstOrDefault(p => p != failed && p.IsPaired && !p.IsPhone && Overlap(p.Name, failed.Name)
+        var other = _peers.FirstOrDefault(p => p != failed && p.IsPaired && !p.IsQueueOnly && Overlap(p.Name, failed.Name)
             && (p.Platform == DevicePlatform.Unknown || failed.Platform == DevicePlatform.Unknown || p.Platform == failed.Platform)
             && (LanDiscovery.Find(p) is not null || (p.Host.Length > 0 && tailscale)));
         return other is null ? "" : $" Try \u201c{other.Name}\u201d.";
@@ -400,13 +443,27 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
     // Enabled only when the clipboard holds files, text, or a picture.
     void UpdateSendClipboard()
     {
+        if (Sending)
+        {
+            SendClipboardButton.IsEnabled = false;
+            return;
+        }
         try
         {
             SendClipboardButton.IsEnabled = Clipboard.ContainsFileDropList() || Clipboard.ContainsText() || Clipboard.ContainsImage();
         }
-        catch (System.Runtime.InteropServices.COMException)
+        catch (COMException)
         {
-            // Another app has the clipboard open; check again on the next tick.
+            // Another app briefly holds the clipboard open; check once more in a moment.
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, async () =>
+            {
+                await System.Threading.Tasks.Task.Delay(150);
+                if (!Sending && IsLoaded)
+                {
+                    try { SendClipboardButton.IsEnabled = Clipboard.ContainsFileDropList() || Clipboard.ContainsText() || Clipboard.ContainsImage(); }
+                    catch (COMException) { }
+                }
+            });
         }
     }
 
@@ -419,19 +476,6 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
             return;
         }
         await SendAsync(_files.Select(f => f.FullPath).ToList(), text, clearWindow: true);
-    }
-
-    // Saved per device, so Settings can show which path it last took.
-    static void RememberPath(Peer peer, SendPath path)
-    {
-        if (peer.LastPath == path)
-            return;
-        peer.LastPath = path;
-        SettingsStore.Update(s =>
-        {
-            if (s.Peers.FindByName(peer.Name) is { } saved)
-                saved.LastPath = path;
-        });
     }
 
     async System.Threading.Tasks.Task SendAsync(List<string> paths, string text, bool clearWindow)
@@ -477,12 +521,11 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
         // An update waits for this send to finish.
         var app = (App)Application.Current;
         app.ActiveSends++;
-        // The files went through (direct or queued), even if the text after them didn't.
-        var filesDone = false;
+        var delivery = new Delivery(peer, paths, text);
         // Files that already arrived leave the window, so trying again sends only the text.
         void ForgetSentFiles()
         {
-            if (filesDone && clearWindow)
+            if (delivery.FilesDone && clearWindow)
                 _files.Clear();
         }
         var stage = new Progress<string>(message =>
@@ -492,47 +535,18 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
         });
         try
         {
-            async System.Threading.Tasks.Task SendDirectAsync()
+            var result = await delivery.RunAsync(progress, cancel.Token, stage);
+            if (result.Queued)
             {
-                SendOutcome? outcome = null;
-                if (paths.Count > 0)
-                {
-                    outcome = await Sender.SendFilesAsync(peer, peer.Token, paths, progress, cancel.Token, stage);
-                    filesDone = true;
-                }
-                if (text.Length > 0)
-                    outcome = await Sender.SendTextAsync(peer, peer.Token, text, cancel.Token, stage);
-                if (outcome is not null)
-                    RememberPath(peer, outcome.Path);
-                ShowStatus(InfoBarSeverity.Success, $"Sent to {peer.Name} ({outcome?.Label}).");
-                if (outcome is { IdentityChanged: true })
-                    app.Notify($"{peer.Name}'s identity changed", "Droprr used Tailscale instead of Wi-Fi. Pair again to use Wi-Fi.");
-            }
-
-            // A phone that gave this PC a token and is open on this network takes the items directly. It can close
-            // Droprr at any moment, so if nothing got through, the items are queued for it instead.
-            var queue = peer.IsPhone && !(peer.Token.Length > 0 && await Sender.IsOnLanAsync(peer, cancel.Token));
-            if (!queue)
-            {
-                try
-                {
-                    await SendDirectAsync();
-                }
-                catch (System.Net.Http.HttpRequestException) when (peer.IsPhone && !cancel.IsCancellationRequested && done == 0)
-                {
-                    queue = true;
-                }
-            }
-            if (queue)
-            {
-                foreach (var path in paths)
-                    await Outbox.EnqueueFileAsync(peer.Name, path, progress, cancel.Token);
-                filesDone = paths.Count > 0;
-                if (text.Length > 0)
-                    Outbox.EnqueueText(peer.Name, Sender.TextType(text), text);
                 // Queuing for a phone is quiet: its "N waiting" badge and the tray count show the result.
                 HideStatus();
                 ShowPeers();
+            }
+            else
+            {
+                ShowStatus(InfoBarSeverity.Success, $"Sent to {peer.Name} ({result.Outcome?.Label}).");
+                if (result.Outcome is { IdentityChanged: true })
+                    app.Notify($"{peer.Name}'s identity changed", "Droprr used Tailscale instead of Wi-Fi. Pair again to use Wi-Fi.");
             }
             if (clearWindow)
             {
@@ -542,7 +556,7 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {
-            ShowTile(SymbolRegular.Dismiss24, filesDone ? "Canceled. The files were sent, the text wasn't." : "Canceled. Nothing was sent.", busy: false);
+            ShowTile(SymbolRegular.Dismiss24, delivery.FilesDone ? "Canceled. The files were sent, the text wasn't." : "Canceled. Nothing was sent.", busy: false);
             CancelSendButton.Visibility = Visibility.Collapsed;
             ForgetSentFiles();
         }
@@ -558,7 +572,7 @@ public partial class SendWindow : Wpf.Ui.Controls.FluentWindow
             var message = ex.Message.Contains(peer.Name, StringComparison.Ordinal)
                 ? ex.Message + SimilarReachableHint(peer)
                 : $"{peer.Name}: {ex.Message}{SimilarReachableHint(peer)}";
-            ShowStatus(InfoBarSeverity.Error, filesDone ? $"The files were sent, but the text wasn't. {message}" : message);
+            ShowStatus(InfoBarSeverity.Error, delivery.FilesDone ? $"The files were sent, but the text wasn't. {message}" : message);
             ForgetSentFiles();
         }
         finally

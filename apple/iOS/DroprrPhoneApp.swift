@@ -25,6 +25,7 @@ struct DroprrPhoneApp: App {
             // Desktops queue items for a phone, so collect them each time the app comes forward. While the
             // app is open it also listens and advertises on the Wi-Fi, so computers can send directly.
             if phase == .active {
+                model.settings.reloadIfNeeded()
                 model.startLocalNetwork()
                 Task { await model.collectInbox() }
                 Task { await model.connectBrowsers() }
@@ -74,7 +75,18 @@ final class PhoneModel {
         guest.onReceive = { [weak self] room, item in self?.receivedFromBrowser(room, item) }
         guest.onProgress = { [weak self] value in if self?.sending == true { self?.progress = value } }
         guest.onBye = { [weak self] room in self?.browserDisconnected(room) }
+        guest.onReceiveProgress = { [weak self] _, progress in self?.showReceiving(progress) }
+        guest.onReceiveFailed = { [weak self] room, name, reason in self?.receiveFailed(room, name: name, reason: reason) }
         guest.onGuest = { [weak self] id, name, token, kind, isNew in self?.guestConnected(id, name: name, token: token, kind: kind, isNew: isNew) }
+    }
+
+    /// The "Receiving…" bar for a large item, from either the Wi-Fi receiver or a connected device.
+    private func showReceiving(_ progress: ReceiveProgress) {
+        if progress.done {
+            if receiving?.id == progress.id { receiving = nil }
+        } else if progress.isWorthShowing {
+            receiving = progress
+        }
     }
 
     // MARK: Local network (protocol 2)
@@ -85,14 +97,7 @@ final class PhoneModel {
         if receiver == nil {
             let receiver = DroprrReceiver(settings: settings, inbox: Self.inbox)
             receiver.onItem = { [weak self] item in self?.record(item, from: nil) }
-            receiver.onReceiveProgress = { [weak self] progress in
-                guard let self else { return }
-                if progress.done {
-                    if self.receiving?.id == progress.id { self.receiving = nil }
-                } else if progress.isWorthShowing {
-                    self.receiving = progress
-                }
-            }
+            receiver.onReceiveProgress = { [weak self] progress in self?.showReceiving(progress) }
             receiver.onPair = { [weak self] in self?.paired($0) }
             receiver.onPairRequest = { [weak self] request in await self?.ask(request) ?? false }
             self.receiver = receiver
@@ -221,8 +226,8 @@ final class PhoneModel {
     var seenItems: [HistoryEntry] { history.filter { !$0.isNew } }
 
     private func record(_ item: ReceivedItem, from source: String?) {
-        // Auto-copy skips big files, which would be read whole on the main thread.
-        if settings.autoCopy {
+        // Auto-copy skips big files (which would be read whole on the main thread) and items from browsers.
+        if settings.autoCopy && !item.fromBrowser {
             if case .file(let url) = item.kind, ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 20 << 20 {
             } else {
                 Clipboard.copy(item)
@@ -599,15 +604,29 @@ final class PhoneModel {
         #endif
     }
 
+    /// A file from a connected device that stopped arriving partway: say so on the Received tab instead of
+    /// leaving nothing behind.
+    private func receiveFailed(_ room: String, name: String, reason: String) {
+        let source = settings.peers.first { $0.isBrowser && $0.deviceID == room }?.name ?? "the other device"
+        let file = (name as NSString).lastPathComponent
+        lastCollect = "Couldn't receive \(file.isEmpty ? "a file" : file) from \(source): \(reason)."
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+    }
+
     private func receivedFromBrowser(_ room: String, _ item: ReceivedItem) {
         let source = settings.peers.first { $0.isBrowser && $0.deviceID == room }?.name
         if case .file(let temp) = item.kind {
             let destination = Self.uniqueDestination(for: temp.lastPathComponent)
-            guard (try? FileManager.default.moveItem(at: temp, to: destination)) != nil else { return }
+            guard (try? FileManager.default.moveItem(at: temp, to: destination)) != nil else {
+                receiveFailed(room, name: temp.lastPathComponent, reason: "this iPhone couldn't save it")
+                return
+            }
             try? FileManager.default.removeItem(at: temp.deletingLastPathComponent())
-            record(ReceivedItem(kind: .file(destination)), from: source)
+            record(ReceivedItem(kind: .file(destination), fromBrowser: true), from: source)
         } else {
-            record(item, from: source)
+            var tagged = item
+            tagged.fromBrowser = true
+            record(tagged, from: source)
         }
     }
 
@@ -619,7 +638,7 @@ final class PhoneModel {
     }
 
     private func collectInboxNow() async {
-        let desktops = settings.peers.filter { !$0.isPhone && !$0.isBrowser }
+        let desktops = settings.peers.filter { !$0.usesOutbox }
         guard !collecting, !desktops.isEmpty else { return }
         collecting = true
         defer { collecting = false }
@@ -652,7 +671,15 @@ final class PhoneModel {
                     let item: ReceivedItem
                     switch entry.type {
                     case "file":
-                        let temp = try await client.download(entry)
+                        // A large file shows a bar while it downloads; small ones finish before a bar would help.
+                        let id = UUID()
+                        if entry.size >= ReceiveProgress.largeBytes { receiving = ReceiveProgress(id: id, received: 0, total: entry.size, done: false) }
+                        defer { if receiving?.id == id { receiving = nil } }
+                        let temp = try await client.download(entry) { [weak self] received, total in
+                            // Only while this download owns the bar, so a late tick can't bring it back.
+                            guard let self, self.receiving?.id == id else { return }
+                            self.receiving = ReceiveProgress(id: id, received: received, total: total ?? entry.size, done: false)
+                        }
                         let dest = Self.uniqueDestination(for: entry.name)
                         try FileManager.default.moveItem(at: temp, to: dest)
                         item = ReceivedItem(kind: .file(dest))
@@ -730,6 +757,13 @@ final class PhoneModel {
             } catch {
                 if Task.isCancelled {
                     lastSendResult = "Canceled sending to \(peer.name)."
+                } else if peer.isPhone, ({
+                    if error is URLError { return true }
+                    if case DroprrError.unreachable = error { return true }
+                    return false
+                }()) {
+                    lastSendResult = "Open Droprr on \(peer.name) on this Wi-Fi to send to it."
+                    UINotificationFeedbackGenerator().notificationOccurred(.error)
                 } else {
                     lastSendResult = "Couldn't send to \(peer.name): \(error.localizedDescription)"
                     UINotificationFeedbackGenerator().notificationOccurred(.error)
@@ -751,10 +785,15 @@ final class PhoneModel {
     /// Whatever is on the clipboard right now, or nil if it's empty.
     func clipboardPayload() -> SendPayload? {
         let pb = UIPasteboard.general
-        if let url = pb.url, !url.isFileURL { return .url(url) }
-        if let text = pb.string { return .text(text) }
+        if let url = pb.url, Links.isWeb(url) { return .url(url) }
+        if let text = pb.string, !text.isEmpty {
+            if let url = Links.singleWebURL(text) { return .url(url) }
+            return .text(text)
+        }
         if let image = pb.image, let png = image.pngData() {
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent("Clipboard.png")
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("droprr-clip-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent("Clipboard.png")
             try? png.write(to: file)
             return .files([file])
         }

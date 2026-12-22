@@ -3,7 +3,7 @@ import Observation
 
 enum DroprrDefaults {
     static let port = 53318
-    static let version = "0.3.3"
+    static let version = "0.3.4"
 }
 
 /// Another device running Droprr, addressed by its Tailscale (MagicDNS) name or 100.x address.
@@ -37,10 +37,13 @@ struct Peer: Codable, Identifiable, Hashable {
     /// For a device reached over WebRTC (platform "web"): "ios" when it's an iPhone rather than a browser.
     var deviceKind: String?
 
-    var isPaired: Bool { isPhone || isBrowser || !(token ?? "").isEmpty }
+    var isPaired: Bool { usesOutbox || !(token ?? "").isEmpty }
 
     /// A phone browser signed in through Browser access (platform "web"): queue-only, like a closed iPhone app.
     var isBrowser: Bool { platform == "web" }
+
+    /// Devices that collect queued items from a computer's outbox (phones and browsers).
+    var usesOutbox: Bool { isPhone || isBrowser }
 
     var isPhone: Bool {
         get { platform == "ios" }
@@ -65,9 +68,11 @@ struct Peer: Codable, Identifiable, Hashable {
         return "Wi-Fi"
     }
 
-    /// HTTPS addresses to try first: only with a pin and an address seen in the last 2 minutes.
+    /// HTTPS addresses to try first: with a pin and either an address seen in the last 2 minutes, or a Wi-Fi-only peer.
     var lanURLs: [URL] {
-        guard DroprrSettings.shared.localNetwork, fingerprint != nil, let lan, let lanSeen, Date().timeIntervalSince(lanSeen) < 120 else { return [] }
+        guard DroprrSettings.shared.localNetwork, fingerprint != nil, let lan else { return [] }
+        let fresh = lanSeen.map { Date().timeIntervalSince($0) < 120 } ?? false
+        guard fresh || baseURL == nil else { return [] }
         return lan.compactMap { URL(string: "https://\($0)") }
     }
 }
@@ -82,38 +87,115 @@ final class DroprrSettings {
     @ObservationIgnored private let tokens: TokenStore
     @ObservationIgnored private let authLock = NSLock()
     @ObservationIgnored private var authSnapshot = AuthSnapshot()
+    @ObservationIgnored private var isLoading = false
+    @ObservationIgnored private var loadedRevision = 0
 
     /// This device's main token: in its pairing QR code and accepted from anyone who has it (e.g. Shortcuts).
-    var token: String { didSet { tokens.set(token, for: "main"); refreshAuth() } }
-    var deviceName: String { didSet { defaults.set(deviceName, forKey: "deviceName") } }
+    var token: String {
+        didSet {
+            guard !isLoading else { refreshAuth(); return }
+            tokens.set(token, for: "main")
+            refreshAuth()
+            bumpRevision()
+        }
+    }
+    var deviceName: String {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(deviceName, forKey: "deviceName")
+            bumpRevision()
+        }
+    }
     /// 1024–65534, so the HTTPS port (port + 1) always fits.
     var port: Int {
         didSet {
-            if !(1024...65534).contains(port) { port = min(max(port, 1024), 65534) }
+            if !(1024...65534).contains(port) { port = min(max(port, 1024), 65534); return }
+            guard !isLoading else { return }
             defaults.set(port, forKey: "port")
+            bumpRevision()
         }
     }
-    var peers: [Peer] { didSet { savePeers(old: oldValue) } }
-    var lastPeerID: UUID? { didSet { defaults.set(lastPeerID?.uuidString, forKey: "lastPeerID") } }
+    var peers: [Peer] {
+        didSet {
+            guard !isLoading else { refreshAuth(); return }
+            savePeers(old: oldValue)
+            bumpRevision()
+        }
+    }
+    var lastPeerID: UUID? {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(lastPeerID?.uuidString, forKey: "lastPeerID")
+            bumpRevision()
+        }
+    }
     /// Copy every received item (text, links, images and files) to the clipboard. Off by default.
-    var autoCopy: Bool { didSet { defaults.set(autoCopy, forKey: "autoCopy") } }
+    var autoCopy: Bool {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(autoCopy, forKey: "autoCopy")
+            bumpRevision()
+        }
+    }
     /// The Bento color theme's ID (see ThemePalette). Sage by default.
-    var theme: String { didSet { defaults.set(theme, forKey: "theme") } }
+    var theme: String {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(theme, forKey: "theme")
+            bumpRevision()
+        }
+    }
     /// The app icon's color (a ThemePalette ID): the home-screen icon on iPhone and the menu bar icon on the Mac.
     /// Chosen apart from the color theme, so changing colors never changes the icon.
-    var appIcon: String { didSet { defaults.set(appIcon, forKey: "appIcon") } }
+    var appIcon: String {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(appIcon, forKey: "appIcon")
+            bumpRevision()
+        }
+    }
     /// The window style (see LookStyle). Atelier by default.
-    var style: String { didSet { defaults.set(style, forKey: "style") } }
+    var style: String {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(style, forKey: "style")
+            bumpRevision()
+        }
+    }
     /// Mac: copy received text and links to the clipboard. On by default.
-    var copyTextAndLinks: Bool { didSet { defaults.set(copyTextAndLinks, forKey: "copyTextAndLinks") } }
+    var copyTextAndLinks: Bool {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(copyTextAndLinks, forKey: "copyTextAndLinks")
+            bumpRevision()
+        }
+    }
     /// Mac: the folder received files are saved to, as a path. Empty means Downloads › Droprr (the default).
-    var saveFolder: String { didSet { defaults.set(saveFolder, forKey: "saveFolder") } }
+    var saveFolder: String {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(saveFolder, forKey: "saveFolder")
+            bumpRevision()
+        }
+    }
     /// "system", "light" or "dark" (Light by default). Spatial is always dark regardless.
-    var colorMode: String { didSet { defaults.set(colorMode, forKey: "colorMode") } }
+    var colorMode: String {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(colorMode, forKey: "colorMode")
+            bumpRevision()
+        }
+    }
     /// Not saved: a device whose token Settings should open for editing ("Missing Token").
     var tokenRequest: UUID?
     /// Protocol 2: listen on the HTTPS port, advertise and browse with Bonjour, and send over Wi-Fi. On by default.
-    var localNetwork: Bool { didSet { defaults.set(localNetwork, forKey: "localNetwork") } }
+    var localNetwork: Bool {
+        didSet {
+            guard !isLoading else { return }
+            defaults.set(localNetwork, forKey: "localNetwork")
+            bumpRevision()
+        }
+    }
     /// This device's stable id: 16 random bytes, lowercase base32 without padding. Made once.
     @ObservationIgnored private(set) var deviceID = ""
     /// This device's certificate and key for HTTPS, made on first use.
@@ -211,14 +293,28 @@ final class DroprrSettings {
         if changed { peers = merged }
     }
 
-    init() {
+    convenience init() {
         let group = Bundle.main.object(forInfoDictionaryKey: "DroprrAppGroup") as? String
         let validGroup = group.flatMap { $0.isEmpty || $0.hasPrefix(".") ? nil : $0 }
-        defaults = validGroup.flatMap { UserDefaults(suiteName: $0) } ?? .standard
-        tokens = TokenStore(accessGroup: validGroup, fallback: defaults)
+        let suite = validGroup.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+        let store = TokenStore(accessGroup: validGroup, fallback: suite)
+        self.init(defaults: suite, tokens: store, migrateStandardDefaults: true, loadIdentity: true)
+    }
+
+    /// Hermetic settings backed by a dedicated UserDefaults suite (for unit tests).
+    convenience init(testDefaults: UserDefaults, loadIdentity: Bool = false) {
+        self.init(defaults: testDefaults,
+                  tokens: TokenStore(accessGroup: nil, fallback: testDefaults, usingKeychain: false),
+                  migrateStandardDefaults: false,
+                  loadIdentity: loadIdentity)
+    }
+
+    init(defaults: UserDefaults, tokens: TokenStore, migrateStandardDefaults: Bool, loadIdentity: Bool) {
+        self.defaults = defaults
+        self.tokens = tokens
         // Earlier Mac builds kept settings in the app's own defaults; carry them into the shared group once.
-        if defaults !== UserDefaults.standard, defaults.string(forKey: "token") == nil, defaults.data(forKey: "peers") == nil,
-           UserDefaults.standard.string(forKey: "token") != nil {
+        if migrateStandardDefaults, defaults !== UserDefaults.standard, defaults.string(forKey: "token") == nil,
+           defaults.data(forKey: "peers") == nil, UserDefaults.standard.string(forKey: "token") != nil {
             for key in ["token", "deviceName", "port", "peers", "lastPeerID"] {
                 if let value = UserDefaults.standard.object(forKey: key) { defaults.set(value, forKey: key) }
             }
@@ -288,10 +384,80 @@ final class DroprrSettings {
         }
 
         if legacyMain != nil { defaults.removeObject(forKey: "token") }
+        isLoading = true
         savePeers(old: peers)   // rewrites the peer list without tokens (tokens that didn't change aren't touched)
-        identity = DeviceIdentity.load(from: tokens, name: "Droprr \(deviceID)")
+        if loadIdentity {
+            identity = DeviceIdentity.load(from: tokens, name: "Droprr \(deviceID)")
+        }
         mergeDuplicates()
+        isLoading = false
+        if defaults.object(forKey: "settingsRevision") == nil {
+            defaults.set(1, forKey: "settingsRevision")
+        }
+        loadedRevision = defaults.integer(forKey: "settingsRevision")
         refreshAuth()
+    }
+
+    private func bumpRevision() {
+        guard !isLoading else { return }
+        let next = defaults.integer(forKey: "settingsRevision") &+ 1
+        let rev = next == 0 ? 1 : next
+        defaults.set(rev, forKey: "settingsRevision")
+        loadedRevision = rev
+    }
+
+    /// Reloads settings and Keychain tokens when another process (main app or share extension) saved changes.
+    func reloadIfNeeded() {
+        guard defaults.integer(forKey: "settingsRevision") != loadedRevision else { return }
+        reload()
+    }
+
+    /// Reloads peers (with Keychain tokens), lastPeerID, port, and appearance/device settings from shared storage.
+    func reload() {
+        isLoading = true
+        defer {
+            isLoading = false
+            loadedRevision = defaults.integer(forKey: "settingsRevision")
+            refreshAuth()
+        }
+        if let main = tokens.get("main"), !main.isEmpty, main != token {
+            token = main
+        }
+        let newDeviceName = defaults.string(forKey: "deviceName") ?? DroprrSettings.defaultDeviceName
+        if deviceName != newDeviceName { deviceName = newDeviceName }
+        let storedPort = defaults.integer(forKey: "port")
+        let newPort = (1024...65534).contains(storedPort) ? storedPort : DroprrDefaults.port
+        if port != newPort { port = newPort }
+
+        var loaded = (defaults.data(forKey: "peers").flatMap { try? JSONDecoder().decode([Lenient<Peer>].self, from: $0) })?
+            .compactMap(\.value) ?? []
+        for i in loaded.indices {
+            let id = loaded[i].id.uuidString
+            loaded[i].token = tokens.get("send." + id)
+            loaded[i].acceptToken = tokens.get("accept." + id)
+        }
+        if peers != loaded { peers = loaded }
+
+        let newLastPeerID = defaults.string(forKey: "lastPeerID").flatMap(UUID.init(uuidString:))
+        if lastPeerID != newLastPeerID { lastPeerID = newLastPeerID }
+
+        let newAutoCopy = defaults.bool(forKey: "autoCopy")
+        if autoCopy != newAutoCopy { autoCopy = newAutoCopy }
+        let newCopyTextAndLinks = defaults.object(forKey: "copyTextAndLinks") as? Bool ?? true
+        if copyTextAndLinks != newCopyTextAndLinks { copyTextAndLinks = newCopyTextAndLinks }
+        let newSaveFolder = defaults.string(forKey: "saveFolder") ?? ""
+        if saveFolder != newSaveFolder { saveFolder = newSaveFolder }
+
+        let newTheme = defaults.string(forKey: "theme") ?? ThemePalette.defaultID
+        if theme != newTheme { theme = newTheme }
+        let newAppIcon = defaults.string(forKey: "appIcon") ?? newTheme
+        if appIcon != newAppIcon { appIcon = newAppIcon }
+        let newStyle = defaults.string(forKey: "style") ?? "atelier"
+        if style != newStyle { style = newStyle }
+        let newColorMode = defaults.string(forKey: "colorMode") ?? "light"
+        if colorMode != newColorMode { colorMode = newColorMode }
+        let newLocalNetwork = defaults.object(forKey: "localNetwork") as? Bool ?? true
+        if localNetwork != newLocalNetwork { localNetwork = newLocalNetwork }
     }
 
     var lastPeer: Peer? {
@@ -329,13 +495,25 @@ final class DroprrSettings {
 
     private struct AuthSnapshot {
         var main = ""
-        var devices: [(token: String, id: UUID, web: Bool)] = []
+        var devices: [(token: String, id: UUID, web: Bool, fingerprint: String?)] = []
     }
 
     private func refreshAuth() {
-        let snapshot = AuthSnapshot(main: token,
-                                    devices: peers.compactMap { peer in peer.acceptToken.flatMap { $0.isEmpty ? nil : ($0, peer.id, peer.isBrowser) } })
+        let snapshot = AuthSnapshot(
+            main: token,
+            devices: peers.compactMap { peer in
+                guard let accept = peer.acceptToken, !accept.isEmpty else { return nil }
+                return (accept, peer.id, peer.isBrowser, peer.fingerprint)
+            }
+        )
         authLock.withLock { authSnapshot = snapshot }
+    }
+
+    /// Thread-safe lookup of a device peer's pinned fingerprint and browser flag for HTTPS client-cert binding.
+    func deviceAuthInfo(_ id: UUID) -> (web: Bool, fingerprint: String?)? {
+        let snapshot = authLock.withLock { authSnapshot }
+        guard let device = snapshot.devices.first(where: { $0.id == id }) else { return nil }
+        return (device.web, device.fingerprint)
     }
 
     var hasMainToken: Bool { authLock.withLock { !authSnapshot.main.isEmpty } }
@@ -359,7 +537,7 @@ final class DroprrSettings {
         return found
     }
 
-    private static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+    static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
         let x = Array(a.utf8), y = Array(b.utf8)
         guard x.count == y.count else { return false }
         return zip(x, y).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0

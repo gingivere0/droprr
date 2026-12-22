@@ -65,8 +65,11 @@ final class Outbox: OutboxServing {
     }
 
     func enqueue(_ received: [ReceivedItem], forPeerID id: String) throws {
-        let peer = DispatchQueue.main.sync { settings.peers.first { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame } }
-        guard let peer else { throw CocoaError(.fileNoSuchFile) }
+        let peer = DispatchQueue.main.sync { () -> Peer? in
+            settings.reloadIfNeeded()
+            return settings.peers.first { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame }
+        }
+        guard let peer, peer.usesOutbox else { throw DroprrReceiver.Failure(404, "unknown device") }
         for item in received {
             switch item.kind {
             case .file(let url): try enqueue(.files([url]), for: peer)
@@ -120,19 +123,19 @@ final class Outbox: OutboxServing {
         }
     }
 
-    func file(id: String, peerID: UUID?) -> (url: URL, name: String, mimeType: String)? {
+    func file(id: String, peerID: UUID?) -> (url: URL?, data: Data?, name: String, mimeType: String)? {
         purgeExpired()
         guard let item = lock.withLock({ items.first { $0.id == id && (peerID == nil || $0.peerID == peerID) } }) else { return nil }
         if let content = item.content {
-            // Text and links download as plain text, so a shortcut can fetch every type the same way.
-            let temp = FileManager.default.temporaryDirectory.appendingPathComponent("droprr-out-\(id).txt")
-            try? Data(content.utf8).write(to: temp)
-            return (temp, item.name, "text/plain; charset=utf-8")
+            // Text and links download as plain text directly from memory, without writing temporary files.
+            return (nil, Data(content.utf8), item.name, "text/plain; charset=utf-8")
         }
+        let url = fileURL(id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let ext = (item.name as NSString).pathExtension.lowercased()
         let mime = ext == "bin" ? "application/octet-stream"
             : UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
-        return (fileURL(id), item.name, mime)
+        return (url, nil, item.name, mime)
     }
 
     func remove(id: String, peerID: UUID?) -> Bool {

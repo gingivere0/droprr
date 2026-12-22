@@ -28,8 +28,18 @@ public sealed record LanDevice(string Id, string Name, DevicePlatform Platform, 
 // Advertises this PC as _droprr._tcp and browses for other Droprr devices (docs/PROTOCOL.md, "Discovery").
 static class LanDiscovery
 {
-    public static readonly TimeSpan FreshFor = TimeSpan.FromMinutes(2);
-    static readonly TimeSpan BrowseEvery = TimeSpan.FromSeconds(20);
+    static readonly TimeSpan InteractiveFreshFor = TimeSpan.FromMinutes(2);
+    static readonly TimeSpan IdleFreshFor = TimeSpan.FromMinutes(3);
+    static readonly TimeSpan InteractiveBrowseEvery = TimeSpan.FromSeconds(20);
+    static readonly TimeSpan IdleBrowseEvery = TimeSpan.FromMinutes(2);
+
+    static volatile bool _interactive;
+    static int _pokeVersion;
+    static readonly object WakeGate = new();
+    static CancellationTokenSource? _delayWake;
+
+    public static TimeSpan FreshFor => _interactive ? InteractiveFreshFor : IdleFreshFor;
+    static TimeSpan BrowseEvery => _interactive ? InteractiveBrowseEvery : IdleBrowseEvery;
 
     static readonly ConcurrentDictionary<string, LanDevice> Found = new();
     static readonly List<Dnssd.Registration> Registrations = new();
@@ -96,6 +106,29 @@ static class LanDiscovery
             Withdraw();
     }
 
+    // Browses every 20 s while a Droprr window is open (waking immediately when one opens), and backs off to
+    // every 2 minutes while idle in the tray.
+    public static void SetInteractive(bool active)
+    {
+        var waking = active && !_interactive;
+        _interactive = active;
+        if (waking)
+            Poke();
+    }
+
+    // Wakes an idle browse delay right away.
+    public static void Poke()
+    {
+        Interlocked.Increment(ref _pokeVersion);
+        CancellationTokenSource? wake;
+        lock (WakeGate)
+        {
+            wake = _delayWake;
+            _delayWake = null;
+        }
+        try { wake?.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
     // Callers hold the Registrations lock.
     static void Withdraw()
     {
@@ -159,7 +192,7 @@ static class LanDiscovery
                 shown = fresh;
                 if (changed)
                     Changed?.Invoke();
-                await Task.Delay(BrowseEvery, cancel);
+                await WaitNextBrowseAsync(cancel);
             }
             catch (OperationCanceledException)
             {
@@ -168,7 +201,36 @@ static class LanDiscovery
             catch (Exception ex)
             {
                 RequestLog.Note($"local network: browse failed: {ex.Message.ReplaceLineEndings(" ")}");
-                try { await Task.Delay(BrowseEvery, cancel); } catch (OperationCanceledException) { return; }
+                try { await WaitNextBrowseAsync(cancel); } catch (OperationCanceledException) { return; }
+            }
+        }
+    }
+
+    static async Task WaitNextBrowseAsync(CancellationToken cancel)
+    {
+        var seenPoke = Volatile.Read(ref _pokeVersion);
+        var delay = BrowseEvery;
+        using var wake = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        lock (WakeGate)
+        {
+            if (Volatile.Read(ref _pokeVersion) != seenPoke)
+                return;
+            _delayWake = wake;
+        }
+        try
+        {
+            await Task.Delay(delay, wake.Token);
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            // Woken early because a window opened.
+        }
+        finally
+        {
+            lock (WakeGate)
+            {
+                if (_delayWake == wake)
+                    _delayWake = null;
             }
         }
     }

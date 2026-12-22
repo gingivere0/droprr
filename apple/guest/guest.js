@@ -9,8 +9,7 @@
 "use strict";
 
 (function () {
-  const { RelaySocket, Link, ICE_SERVERS, sdpFingerprint, sameSecret, base64url, randomId } = self.DroprrRtc;
-  const PART = 512 * 1024;
+  const { RelaySocket, connectHost, Link, ICE_SERVERS, sdpFingerprint, sameSecret, base64url, randomId } = self.DroprrRtc;
   const links = new Map(); // room -> { pc, relay, link, done }
 
   const post = (message) => window.webkit.messageHandlers.droprr.postMessage(message);
@@ -22,18 +21,36 @@
     return btoa(text);
   }
 
-  // Files go to the app in parts, then it saves them.
-  async function deliver(room, item, nextKey) {
-    if (item.kind !== "file") {
-      post({ t: "text", room, kind: item.kind, content: item.content });
-      return;
-    }
+  function deliver(room, item) {
+    post({ t: "text", room, kind: item.kind, content: item.content });
+  }
+
+  // Incoming files stream straight to the app in <= 512 KB parts so large files never buffer in WebKit RAM.
+  function openFileStream(room, nextKey, { name, size }) {
     const key = nextKey();
-    post({ t: "fileStart", room, key, name: item.name, size: item.blob.size });
-    for (let offset = 0; offset < item.blob.size; offset += PART) {
-      post({ t: "filePart", key, data: toBase64(await item.blob.slice(offset, offset + PART).arrayBuffer()) });
-    }
-    post({ t: "fileEnd", key });
+    post({ t: "fileStart", room, key, name, size });
+    return {
+      write(bytes) {
+        post({ t: "filePart", key, data: toBase64(bytes) });
+      },
+      finish() {
+        post({ t: "fileEnd", key });
+      },
+      abort(reason) {
+        post({ t: "fileAbort", key, e: String(reason || "") });
+      },
+    };
+  }
+
+  // Progress both ways, about once a percent (every 16 KB chunk would flood the app).
+  function throttledProgress(roomOf) {
+    let shown = null;
+    return (p) => {
+      const step = Math.max(256 * 1024, p.total / 100);
+      if (shown && shown.id === p.id && shown.direction === p.direction && p.done < p.total && p.done - shown.done < step) return;
+      shown = { id: p.id, direction: p.direction, done: p.done };
+      post({ t: "progress", room: roomOf(), direction: p.direction, done: p.done, total: p.total });
+    };
   }
 
   function close(room) {
@@ -104,6 +121,7 @@
       current.relay.close();
       let rid = 0;
       current.link = new Link(channel, {
+        pc,
         onControl: (message) => {
           if (message.t === "welcome") {
             current.done = true;
@@ -119,8 +137,9 @@
             post({ t: "denied", room, e: String(message.e || "") });
           }
         },
-        onItem: (item) => deliver(room, item, () => `${room}:${++rid}`),
-        onProgress: (p) => post({ t: "progress", room, direction: p.direction, done: p.done, total: p.total }),
+        onItem: (item) => deliver(room, item),
+        onFileStream: (file) => openFileStream(room, () => `${room}:${++rid}`, file),
+        onProgress: throttledProgress(() => room),
         onClose: () => {
           pc.close();
           // Only this room's current connection reports closed. One that was replaced or closed on purpose
@@ -137,16 +156,29 @@
     };
   }
 
-  // item: { req, kind: "text" | "url", content } or { req, kind: "file", out, name, type }.
+  // item: { req, kind: "text" | "url", content } or { req, kind: "file", out, name, size?, type }.
   async function send(room, item) {
     const current = links.get(room);
     try {
       if (!current?.link?.open) throw new Error("not connected");
       if (item.kind === "file") {
-        const response = await fetch(`out/${encodeURIComponent(item.out)}`);
-        if (!response.ok) throw new Error("couldn't read the file");
-        const blob = await response.blob();
-        await current.link.sendFile(new Blob([blob], { type: item.type || "application/octet-stream" }), item.name);
+        const type = item.type || "application/octet-stream";
+        if (typeof item.size === "number" && item.size > 0) {
+          await current.link.sendFile({
+            size: item.size,
+            type,
+            read: async (offset, length) => {
+              const r = await fetch(`out/${encodeURIComponent(item.out)}?offset=${offset}&length=${length}`);
+              if (!r.ok) throw new Error("couldn't read the file");
+              return await r.arrayBuffer();
+            },
+          }, item.name);
+        } else {
+          const response = await fetch(`out/${encodeURIComponent(item.out)}`);
+          if (!response.ok) throw new Error("couldn't read the file");
+          const blob = await response.blob();
+          await current.link.sendFile(new Blob([blob], { type }), item.name);
+        }
       } else {
         await current.link.sendText(item.content, item.kind);
       }
@@ -198,7 +230,7 @@
         cert, name, known, room, secret: null, guests: new Map(),
         fp: base64url(Uint8Array.from(sha.value.split(":"), (x) => parseInt(x, 16))),
       };
-      h.relay = new RelaySocket(`${relay}/host/${key}`, {
+      h.relay = connectHost(relay, key, {
         keepalive: true,
         onMessage: (data) => {
           if (data.t === "from" && typeof data.cid === "string" && data.m) signal(h, data.cid, data.m);
@@ -242,6 +274,7 @@
     let rid = 0;
     let id = null;
     guest.link = new Link(channel, {
+      pc: guest.pc,
       accepting: () => guest.accepted,
       onControl: (message) => {
         if (message.t !== "hello" || guest.hello) return;
@@ -266,8 +299,9 @@
         guest.link.control({ t: "welcome", name: h.name, token, kind: "ios" });
         post({ t: "guest", room: id, name: String(message.name || "").slice(0, 64), token, kind: message.kind === "ios" ? "ios" : "web", isNew: !byToken });
       },
-      onItem: (item) => deliver(id, item, () => `${id}:${++rid}`),
-      onProgress: (p) => post({ t: "progress", room: id, direction: p.direction, done: p.done, total: p.total }),
+      onItem: (item) => deliver(id, item),
+      onFileStream: (file) => openFileStream(id, () => `${id}:${++rid}`, file),
+      onProgress: throttledProgress(() => id),
       onClose: () => {
         if (h.guests.get(cid) === guest) h.guests.delete(cid);
         guest.pc.close();

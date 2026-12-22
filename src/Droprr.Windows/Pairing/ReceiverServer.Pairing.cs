@@ -59,22 +59,15 @@ sealed record CheckedPair(string Name, DevicePlatform Platform, string Host, int
 sealed partial class ReceiverServer
 {
     static readonly TimeSpan PromptTimeout = TimeSpan.FromSeconds(60);
-    static readonly TimeSpan SessionTimeout = TimeSpan.FromSeconds(30);
-    static readonly TimeSpan BackoffWindow = TimeSpan.FromMinutes(10);
     const long MaxPairBody = 64 * 1024;
 
     // Shows the prompt and returns whether the person accepted. Set by the app; without it, requests are declined.
     // Throws OperationCanceledException if `cancel` fires first (the request timed out or was abandoned).
     public Func<LanPairPrompt, CancellationToken, Task<bool>>? ConfirmLanPair { get; set; }
 
-    // The one pairing in progress: from /pair/request until /pair/confirm answers, or SessionTimeout passes
-    // without a confirm. Prompting is set (under the same lock) once confirm has taken it, so the slot stays busy
-    // while the person is asked, and a new request can't slip in between. Same rules as the Apple apps.
-    sealed record PairSession(string Id, IPAddress Remote, string Fingerprint, string DeviceId, string Name, DevicePlatform Platform,
-        string Commit, string Nonce, DateTime Created, bool Prompting = false);
+    readonly LanPairGuard _pairGuard = new();
 
-    PairSession? _session;
-    readonly Dictionary<IPAddress, List<DateTime>> _refusals = new();
+    internal static string StrikeBucket(IPAddress address) => LanPairGuard.StrikeBucket(address);
 
     static IPAddress RemoteOf(HttpContext context)
     {
@@ -118,14 +111,14 @@ sealed partial class ReceiverServer
         // Phones send a token too when they can receive directly over the local network.
         PairRequested?.Invoke(new PairRequest(target, body.Name, body.Platform, phone ? null : body.Host, body.Port,
             body.SendToken, acceptToken, body.Id, fingerprint, body.TlsPort, body.Lan));
-        return Results.Json(PairResponse(acceptToken));
+        return Results.Json(await PairResponseAsync(acceptToken));
     }
 
     // Step 1: { id, name, platform, commit } -> { ok, session, nonce }.
     async Task<IResult> LanPairRequestAsync(HttpContext context)
     {
         var remote = RemoteOf(context);
-        if (IsBackedOff(remote))
+        if (_pairGuard.IsBackedOff(remote))
             return Error("too many requests", StatusCodes.Status429TooManyRequests);
         if (ClientFingerprint(context) is not { } fingerprint)
             return Error("pairing needs this device's certificate as a TLS client certificate", StatusCodes.Status400BadRequest);
@@ -140,14 +133,11 @@ sealed partial class ReceiverServer
             return Error("name and platform are required", StatusCodes.Status400BadRequest);
         if (raw?.Fp is { Length: > 0 } claimed && !claimed.Trim().Equals(fingerprint, StringComparison.OrdinalIgnoreCase))
             return Error("fp doesn't match the client certificate", StatusCodes.Status400BadRequest);
-        var session = new PairSession(Guid.NewGuid().ToString("N"), remote, fingerprint, id, body.Name, body.Platform, commit,
-            DeviceIdentity.NewNonce(), DateTime.UtcNow);
-        lock (_refusals)
-        {
-            if (_session is { } open && (open.Prompting || DateTime.UtcNow - open.Created < SessionTimeout))
-                return Error("another pairing request is waiting", StatusCodes.Status429TooManyRequests);
-            _session = session;
-        }
+
+        var session = new PairSession(Guid.NewGuid().ToString("N"), StrikeBucket(remote), fingerprint, id, body.Name,
+            body.Platform, commit, DeviceIdentity.NewNonce(), DateTime.UtcNow);
+        if (!_pairGuard.TryOpenSession(remote, session, out var busyError))
+            return Error(busyError!, StatusCodes.Status429TooManyRequests);
         return Results.Json(new { ok = true, session = session.Id, nonce = session.Nonce });
     }
 
@@ -155,33 +145,36 @@ sealed partial class ReceiverServer
     async Task<IResult> LanPairConfirmAsync(HttpContext context)
     {
         var remote = RemoteOf(context);
+        if (_pairGuard.IsBackedOff(remote))
+            return Error("too many requests", StatusCodes.Status429TooManyRequests);
+
         var (raw, unreadable) = await ReadJsonAsync<PairBody>(context, MaxPairBody, "{\"session\", \"nonce\", ...}");
         if (unreadable is not null)
             return unreadable;
         var body = CheckedPair.From(raw);
 
-        PairSession? session;
-        lock (_refusals)
+        var nonceCommit = body.Nonce is { } revealedNonce ? DeviceIdentity.Commit(revealedNonce) : null;
+        var claim = _pairGuard.TryClaimSession(remote, body.Session, ClientFingerprint(context), nonceCommit, body.PortsValid, out var session);
+        switch (claim)
         {
-            session = _session;
-            if (session is null || session.Prompting || session.Id != body.Session || DateTime.UtcNow - session.Created >= SessionTimeout
-                || ClientFingerprint(context) != session.Fingerprint)
+            case LanPairClaim.BackedOff:
+                return Error("too many requests", StatusCodes.Status429TooManyRequests);
+            case LanPairClaim.NotFound:
                 return Error("unknown or expired pairing session", StatusCodes.Status404NotFound);
-            _session = session = session with { Prompting = true };
+            case LanPairClaim.Busy:
+                return Error("another pairing request is waiting", StatusCodes.Status429TooManyRequests);
+            case LanPairClaim.BadNonce:
+                return Error("nonce doesn't match the commit", StatusCodes.Status400BadRequest);
+            case LanPairClaim.BadPorts:
+                return Error("port must be from 1 to 65535", StatusCodes.Status400BadRequest);
         }
+
         try
         {
-            if (body.Nonce is not { } nonce || DeviceIdentity.Commit(nonce) != session.Commit)
-            {
-                Refused(remote);
-                return Error("nonce doesn't match the commit", StatusCodes.Status400BadRequest);
-            }
-            if (!body.PortsValid)
-                return Error("port must be from 1 to 65535", StatusCodes.Status400BadRequest);
             // Pairing again: the same peer, with fresh tokens.
-            var repair = Settings.Peers.FindRepairable(session.DeviceId, session.Fingerprint, session.Platform)?.Name;
+            var repair = Settings.Peers.FindRepairable(session!.DeviceId, session.Fingerprint, session.Platform)?.Name;
 
-            var code = DeviceIdentity.PairingCode(DeviceIdentity.Fingerprint(Settings), session.Fingerprint, nonce, session.Nonce);
+            var code = DeviceIdentity.PairingCode(DeviceIdentity.Fingerprint(Settings), session.Fingerprint, body.Nonce!, session.Nonce);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
             timeout.CancelAfter(PromptTimeout);
             bool? accepted;
@@ -195,7 +188,7 @@ sealed partial class ReceiverServer
             }
             if (accepted != true)
             {
-                Refused(remote);
+                _pairGuard.RecordRefusal(remote, session.Bucket);
                 RequestLog.Note($"local network: pairing request from {session.Name} {(accepted is null ? "timed out" : "declined")}");
                 return accepted is null
                     ? Error("timed out", StatusCodes.Status408RequestTimeout)
@@ -207,43 +200,16 @@ sealed partial class ReceiverServer
             PairTarget target = repair is not null ? new PairTarget.Repair(repair) : new PairTarget.New();
             PairRequested?.Invoke(new PairRequest(target, session.Name, session.Platform, phone ? null : body.Host, body.Port,
                 body.SendToken, acceptToken, session.DeviceId, session.Fingerprint, body.TlsPort, body.Lan));
-            return Results.Json(PairResponse(acceptToken));
+            return Results.Json(await PairResponseAsync(acceptToken));
         }
         finally
         {
-            // The session is used up whatever happened.
-            lock (_refusals)
-            {
-                if (_session?.Id == session.Id)
-                    _session = null;
-            }
+            _pairGuard.EndPrompt();
         }
     }
 
     // The /pair and /pair/confirm response: this PC's pairing fields (OwnDevice), with the device token minted for
     // the caller.
-    Dictionary<string, object?> PairResponse(string acceptToken) =>
-        new(OwnDevice.PairFields(Settings, TailscaleNetwork.OwnHost(), acceptToken, LanListening)) { ["ok"] = true };
-
-    // Three declines, timeouts, or bad reveals from one address within 10 minutes: that address waits 10 minutes.
-    bool IsBackedOff(IPAddress address)
-    {
-        lock (_refusals)
-        {
-            if (!_refusals.TryGetValue(address, out var times))
-                return false;
-            times.RemoveAll(t => DateTime.UtcNow - t > BackoffWindow);
-            return times.Count >= 3;
-        }
-    }
-
-    void Refused(IPAddress address)
-    {
-        lock (_refusals)
-        {
-            if (!_refusals.TryGetValue(address, out var times))
-                _refusals[address] = times = new List<DateTime>();
-            times.Add(DateTime.UtcNow);
-        }
-    }
+    async Task<Dictionary<string, object?>> PairResponseAsync(string acceptToken) =>
+        new(OwnDevice.PairFields(Settings, await TailscaleNetwork.OwnHostAsync(), acceptToken, LanListening)) { ["ok"] = true };
 }

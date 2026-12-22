@@ -39,9 +39,19 @@ public partial class App : Application
     DispatcherTimer? _networkDebounce;
     DispatcherTimer? _updateCheck;
 
-    internal AppSettings Settings { get; private set; } = null!;
+    volatile AppSettings _settings = null!;
 
-    // Sends in progress from the Send window; an update waits for them (and for anything arriving).
+    // Treated as an immutable snapshot once published; SettingsStore.Load and SettingsStore.Update always produce a
+    // fresh deserialized object graph, so Kestrel and UI threads read it concurrently without locks.
+    internal AppSettings Settings
+    {
+        get => _settings;
+        private set => _settings = value;
+    }
+
+    internal void PublishSettings(AppSettings settings) => _settings = settings;
+
+    // Sends in progress from the Send window or the local API; an update waits for them (and for anything arriving).
     internal int ActiveSends { get; set; }
 
     // Raised on the UI thread after settings change (saved in Settings, or a device paired), so open windows can refresh.
@@ -155,7 +165,8 @@ public partial class App : Application
                 item.Refresh();
         }, Dispatcher);
         WatchOutbox();
-        _updateCheck = new DispatcherTimer(TimeSpan.FromSeconds(5), DispatcherPriority.Background, (_, _) => CheckForUpdate(), Dispatcher);
+        if (LiveUpdate.IsActive)
+            _updateCheck = new DispatcherTimer(TimeSpan.FromSeconds(5), DispatcherPriority.Background, (_, _) => CheckForUpdate(), Dispatcher);
         await StartReceiverAsync();
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         await StartBrowserHostAsync();
@@ -170,7 +181,8 @@ public partial class App : Application
         // Started by the user rather than at sign-in or by an update: show something.
         if (!e.Args.Contains("--background") && !e.Args.Contains("--replace"))
             HandleLaunch(e.Args);
-        try { LiveUpdate.RemoveOldVersions(); } catch { /* old folders are only clutter */ }
+        if (LiveUpdate.IsActive)
+            try { LiveUpdate.RemoveOldVersions(); } catch { /* old folders are only clutter */ }
     }
 
     // A launch's command line: "--send <files>" from Explorer's Send To, "--settings", or nothing (Search,
@@ -292,8 +304,16 @@ public partial class App : Application
     {
         if (_settingsWindow is not { IsLoaded: true })
         {
-            _settingsWindow = new SettingsWindow(this);
-            _settingsWindow.Show();
+            var window = new SettingsWindow(this);
+            window.Closed += (_, _) =>
+            {
+                if (_settingsWindow == window)
+                    _settingsWindow = null;
+                UpdateDiscoveryActivity();
+            };
+            _settingsWindow = window;
+            window.Show();
+            UpdateDiscoveryActivity();
         }
         BringToFront(_settingsWindow);
         if (focusPeerToken is not null)
@@ -324,7 +344,7 @@ public partial class App : Application
         var peer = SavePeer(request);
         // It may be the same device as one paired over Tailscale whose id this PC hadn't learned yet.
         Dispatcher.BeginInvoke(async () => await LearnAndMergePeersAsync());
-        _tray?.Notify($"{peer.Name} paired", peer.IsPhone
+        _tray?.Notify($"{peer.Name} paired", peer.IsQueueOnly
             ? "Items you send to it wait here until it checks in."
             : "You can now send to it from this PC.");
         DevicePaired?.Invoke(peer);
@@ -340,11 +360,22 @@ public partial class App : Application
     {
         if (_pairWindow is not { IsLoaded: true })
         {
-            _pairWindow = new PairWindow(SettingsStore.Load()) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
-            _pairWindow.Show();
+            var window = new PairWindow(SettingsStore.Load()) { WindowStartupLocation = WindowStartupLocation.CenterScreen };
+            window.Closed += (_, _) =>
+            {
+                if (_pairWindow == window)
+                    _pairWindow = null;
+                UpdateDiscoveryActivity();
+            };
+            _pairWindow = window;
+            window.Show();
+            UpdateDiscoveryActivity();
         }
         BringToFront(_pairWindow);
     }
+
+    void UpdateDiscoveryActivity() =>
+        LanDiscovery.SetInteractive(_sendWindow is not null || _settingsWindow is not null || _pairWindow is not null);
 
     // Browser access over the internet: the hidden page that connects browsers through the relay. Null when
     // WebView2 isn't available, in which case only the PC's own page works.
@@ -354,6 +385,7 @@ public partial class App : Application
     async Task StartBrowserHostAsync(int attempt = 1)
     {
         var host = new BrowserHost(() => Settings, BrowserAccess, OnBrowserHello);
+        host.ItemReceived += item => Dispatcher.BeginInvoke(() => OnItemReceived(item));
         try
         {
             await host.StartAsync();
@@ -418,11 +450,11 @@ public partial class App : Application
     // fails (for example, an older app), the entered token keeps working.
     internal async Task PairWithComputersAsync(IEnumerable<string> names)
     {
-        if (TailscaleNetwork.OwnHost() is not { } host)
+        if (await TailscaleNetwork.OwnHostAsync() is not { } host)
             return;
         foreach (var name in names)
         {
-            if (Settings.Peers.FindByName(name) is not { IsPhone: false } peer || peer.Token.Length == 0 || peer.Host.Length == 0)
+            if (Settings.Peers.FindByName(name) is not { IsQueueOnly: false } peer || peer.Token.Length == 0 || peer.Host.Length == 0)
                 continue;
             var minted = SettingsStore.NewToken();
             // Accept the new token while asking, since the computer may call back right away. The previous one
@@ -458,8 +490,16 @@ public partial class App : Application
         }
         else
         {
-            _sendWindow = new SendWindow(SettingsStore.Load(), paths);
-            _sendWindow.Show();
+            var window = new SendWindow(SettingsStore.Load(), paths);
+            window.Closed += (_, _) =>
+            {
+                if (_sendWindow == window)
+                    _sendWindow = null;
+                UpdateDiscoveryActivity();
+            };
+            _sendWindow = window;
+            window.Show();
+            UpdateDiscoveryActivity();
         }
         BringToFront(_sendWindow);
     }
@@ -525,7 +565,7 @@ public partial class App : Application
 
         ReceiverServer Create(bool withoutLan)
         {
-            var created = new ReceiverServer(() => Settings) { WithoutLan = withoutLan, BrowserAccess = BrowserAccess };
+            var created = new ReceiverServer(() => Settings) { WithoutLan = withoutLan, BrowserAccess = BrowserAccess, LocalApiSend = LocalApiSendAsync };
             created.BrowserRemoved += name => Dispatcher.BeginInvoke(() => RemoveBrowser(name));
             created.ItemReceived += item => Dispatcher.BeginInvoke(() => OnItemReceived(item));
             created.InboxPolled += device => Dispatcher.BeginInvoke(() => OnInboxPolled(device));
@@ -570,14 +610,31 @@ public partial class App : Application
         }
     }
 
+    // A send through the local API (an AI assistant using the MCP server, for example), the same as one from the
+    // Send window. An update waits for it too.
+    async Task<DeliveryResult> LocalApiSendAsync(Peer peer, IReadOnlyList<string> paths, string text, CancellationToken cancel)
+    {
+        await Dispatcher.InvokeAsync(() => ActiveSends++);
+        try
+        {
+            return await new Delivery(peer, paths, text).RunAsync(cancel: cancel);
+        }
+        finally
+        {
+            _ = Dispatcher.InvokeAsync(() => ActiveSends--);
+        }
+    }
+
     void OnItemReceived(ReceivedItem item)
     {
+        var copyText = !item.FromBrowser && Settings.CopyTextToClipboard;
+        var copyFiles = !item.FromBrowser && Settings.CopyFilesToClipboard;
         if (item.Kind is ItemKind.Text or ItemKind.Url)
         {
-            if (Settings.CopyTextToClipboard)
+            if (copyText)
                 ClipboardHelper.TrySetText(item.Content!);
         }
-        else if (Settings.CopyFilesToClipboard && item.Path is not null)
+        else if (copyFiles && item.Path is not null)
             QueueFileForClipboard(item.Path);
 
         Recent.Insert(0, new RecentItem(item));
@@ -587,10 +644,9 @@ public partial class App : Application
 
         var title = item.Kind switch
         {
-            ItemKind.File when Settings.CopyFilesToClipboard => "File received and copied",
-            ItemKind.File => "File received",
-            ItemKind.Url => Settings.CopyTextToClipboard ? "Link received and copied" : "Link received",
-            _ => Settings.CopyTextToClipboard ? "Text received and copied" : "Text received",
+            ItemKind.File => copyFiles ? "File received and copied" : "File received",
+            ItemKind.Url => copyText ? "Link received and copied" : "Link received",
+            _ => copyText ? "Text received and copied" : "Text received",
         };
         _tray?.Notify(title, item.Display, item);
     }
@@ -613,6 +669,7 @@ public partial class App : Application
     // Tailscale's address can appear or change after startup (sign-in, reconnect), so rebind when it does.
     void OnNetworkAddressChanged(object? sender, EventArgs e)
     {
+        TailscaleNetwork.InvalidateCache();
         Dispatcher.BeginInvoke(() =>
         {
             _networkDebounce ??= new DispatcherTimer(TimeSpan.FromSeconds(2), DispatcherPriority.Background, OnNetworkSettled, Dispatcher);
