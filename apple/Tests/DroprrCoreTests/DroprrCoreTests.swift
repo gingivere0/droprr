@@ -429,7 +429,7 @@ final class DroprrCoreTests: XCTestCase {
         _ = appSettings.applyPairing(PairRequest(
             name: "Work Mac", platform: "macos", host: "", port: 53318,
             token: "tok-v2", acceptToken: "acc-v2", deviceID: devID, fingerprint: fp1,
-            tlsPort: 53319, lan: ["192.168.1.50:53319"], target: .new
+            tlsPort: 53319, lan: ["192.168.1.50:53319"], target: .match
         ))
         XCTAssertEqual(appSettings.peers.count, 1)
         XCTAssertEqual(appSettings.peers[0].id, idA)
