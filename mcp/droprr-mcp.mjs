@@ -10,7 +10,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const SERVER = { name: "droprr", version: "0.1.0" };
+const SERVER = { name: "droprr", version: "0.3.4" };
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 // ---- The app's local API -----------------------------------------------------------------------------------
